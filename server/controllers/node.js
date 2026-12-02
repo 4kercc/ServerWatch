@@ -197,6 +197,9 @@ module.exports = {
         // 管理员模式带上真实安装脚本与对接信息
         data.script = getShell(ctx.origin + '/client/install/' + data.id)
       }
+      // 任何情况下详情接口都不返回 SSH 密码/私钥明文 (凭据仅服务端批量下发内部使用)
+      delete data.ssh_password
+      delete data.ssh_key
       result.data = data
       result.isGuest = !ctx.authData
     } else {
