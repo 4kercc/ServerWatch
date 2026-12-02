@@ -45,6 +45,10 @@ router.post('/api/batch/exec', authorize.check, batch.exec)
 router.post('/api/batch/exec/stream', authorize.check, batch.execStream)
 router.post('/api/batch/upload', authorize.check, batch.upload)
 router.post('/api/batch/upload/stream', authorize.check, batch.uploadStream)
+// 大文件分片上传 (最大 5GB)：初始化 -> 顺序分片 -> 完成登记
+router.post('/api/batch/file/init', authorize.check, batch.fileInit)
+router.post('/api/batch/file/chunk', authorize.check, batch.fileChunk)
+router.post('/api/batch/file/finish', authorize.check, batch.fileFinish)
 
 // 4. 探针客户端路由
 router.use('/client', client.routes(), client.allowedMethods())

@@ -26,11 +26,12 @@ const CMD_TIMEOUT_OPTIONS = [
 ]
 
 const UPLOAD_TIMEOUT_OPTIONS = [
-  { label: '10 秒 (小配置文件)', value: 10 },
-  { label: '30 秒 (推荐)', value: 30 },
-  { label: '60 秒', value: 60 },
-  { label: '300 秒 (大文件)', value: 300 },
-  { label: '∞ 无限', value: 0 }
+  { label: '60 秒 (小文件)', value: 60 },
+  { label: '300 秒 (中等文件)', value: 300 },
+  { label: '900 秒 (较大文件)', value: 900 },
+  { label: '1800 秒 (推荐，GB 级)', value: 1800 },
+  { label: '3600 秒', value: 3600 },
+  { label: '∞ 无限 (超大文件)', value: 0 }
 ]
 
 const FILE_MODES = [
@@ -40,7 +41,7 @@ const FILE_MODES = [
   { label: '0640 组内可读', value: '0640' }
 ]
 
-const MAX_UPLOAD_BYTES = 32 * 1024 * 1024
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024 // 5GB
 
 const STATUS_META = {
   pending: { text: '等待下发', cls: 'bg-muted text-muted-foreground border-border', icon: Clock },
@@ -61,7 +62,8 @@ function getCapability(n) {
   const ver = parseInt((n.snapshot || {}).agent_version, 10) || 0
   const hasAgent = Boolean(n.installed) && ver >= 2
   const legacyAgent = Boolean(n.installed) && ver < 2
-  return { hasSsh, hasAgent, legacyAgent, ver }
+  const sudoMode = parseInt((n.snapshot || {}).agent_sudo, 10) === 1
+  return { hasSsh, hasAgent, legacyAgent, ver, sudoMode }
 }
 
 function formatBytes(n) {
@@ -89,9 +91,11 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
   const [remoteName, setRemoteName] = useState('')
   const [remoteDir, setRemoteDir] = useState('/tmp')
   const [fileMode, setFileMode] = useState('0644')
-  const [uploadTimeout, setUploadTimeout] = useState(30)
+  const [uploadTimeout, setUploadTimeout] = useState(1800)
   const [postCommand, setPostCommand] = useState('')
   const [postCommandTimeout, setPostCommandTimeout] = useState(10)
+  const [uploadProgress, setUploadProgress] = useState(0)
+  const [uploadStage, setUploadStage] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const [preparing, setPreparing] = useState(false)
 
@@ -203,16 +207,46 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
       : r))
   }
 
-  const readFileAsBase64 = (f) => new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = String(reader.result || '')
-      const idx = result.indexOf(',')
-      resolve(idx >= 0 ? result.slice(idx + 1) : result)
+  // 大文件分片上传：先传到服务端临时目录，再按 file_token 批量下发（支持 5GB）
+  const uploadFileChunked = async (f) => {
+    const token = localStorage.getItem('token')
+    const auth = token ? { Authorization: token } : {}
+
+    const initResp = await fetch('/api/batch/file/init', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify({ filename: remoteName || f.name, size: f.size })
+    })
+    const initJson = await initResp.json().catch(() => ({}))
+    if (!initResp.ok) throw new Error(initJson.message || `初始化上传失败 (HTTP ${initResp.status})`)
+
+    const uploadToken = initJson.data.token
+    const chunkSize = initJson.data.chunk_size || 8 * 1024 * 1024
+    let offset = 0
+
+    while (offset < f.size) {
+      const end = Math.min(offset + chunkSize, f.size)
+      const blob = f.slice(offset, end)
+      const resp = await fetch(`/api/batch/file/chunk?token=${encodeURIComponent(uploadToken)}&offset=${offset}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', ...auth },
+        body: blob
+      })
+      const j = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(j.message || `分片上传失败 (HTTP ${resp.status})`)
+      offset = j.data.received
+      setUploadProgress(f.size ? Math.min(100, Math.round((offset / f.size) * 100)) : 100)
     }
-    reader.onerror = () => reject(new Error('读取本地文件失败'))
-    reader.readAsDataURL(f)
-  })
+
+    const finResp = await fetch('/api/batch/file/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify({ token: uploadToken })
+    })
+    const finJson = await finResp.json().catch(() => ({}))
+    if (!finResp.ok) throw new Error(finJson.message || `完成上传失败 (HTTP ${finResp.status})`)
+    return finJson.data.file_token
+  }
 
   // 通用 SSE 流式消费：命令与文件下发共用
   const runStream = async (url, payload, targets, pendingText) => {
@@ -332,12 +366,15 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
     const name = (remoteName || file.name).trim()
     if (!name) { setError('远端文件名不能为空'); return }
     if (!remoteDir.trim().startsWith('/')) { setError('远端目录必须是绝对路径，例如 /tmp'); return }
-    if (file.size > MAX_UPLOAD_BYTES) { setError('文件超过 32MB 上限'); return }
+    if (file.size > MAX_UPLOAD_BYTES) { setError('文件超过 5GB 上限'); return }
 
     const targets = nodes.filter(n => selected.has(nodeKey(n)))
     setPreparing(true)
+    setUploadProgress(0)
+    setUploadStage('正在上传文件到服务端...')
     try {
-      const base64 = await readFileAsBase64(file)
+      const fileToken = await uploadFileChunked(file)
+      setUploadStage('文件已就绪，开始批量下发...')
       await runStream(
         '/api/batch/upload/stream',
         {
@@ -345,7 +382,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
           filename: name,
           remote_dir: remoteDir.trim(),
           mode: fileMode,
-          content_base64: base64,
+          file_token: fileToken,
           timeout: uploadTimeout,
           command: postCommand.trim(),
           command_timeout: postCommandTimeout,
@@ -355,9 +392,11 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
         '📦 正在通过 SSH / 探针通道传输文件...'
       )
     } catch (e) {
-      setError(e.message || '读取文件失败')
+      setError(e.message || '文件上传失败')
     } finally {
       setPreparing(false)
+      setUploadStage('')
+      setUploadProgress(0)
     }
   }
 
@@ -474,7 +513,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                       <ShieldCheck className="h-3 w-3 text-emerald-500 flex-shrink-0" title="SSH 通道可用" />
                     )}
                     {cap.hasAgent && (
-                      <Bot className="h-3 w-3 text-blue-400 flex-shrink-0" title={`探针 v${cap.ver} 任务通道可用`} />
+                      <Bot className={`h-3 w-3 flex-shrink-0 ${cap.sudoMode ? 'text-amber-400' : 'text-blue-400'}`} title={`探针 v${cap.ver}${cap.sudoMode ? ' · sudo 任务通道（root）' : ' 任务通道'}可用`} />
                     )}
                     {!cap.hasSsh && !cap.hasAgent && (
                       <ShieldAlert className={`h-3 w-3 flex-shrink-0 ${cap.legacyAgent ? 'text-amber-500' : 'text-red-400'}`} title={cap.legacyAgent ? '探针版本过低，请重新执行一键安装命令升级' : '无可用通道（未配置 SSH 且未安装探针）'} />
@@ -516,7 +555,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
               <option value="agent">仅探针（monitor 权限，需新版探针）</option>
             </select>
             <span className="text-[11px] text-muted-foreground">
-              探针通道由 <code className="font-mono">monitor</code> 非 root 用户执行，无法完成需要 root 的操作（如 systemctl / 写入 /etc）。
+              探针通道默认由 <code className="font-mono">monitor</code> 非 root 用户执行；若安装时启用 sudo，则命令与文件操作通过 <code className="font-mono">sudo -n</code> 以 root 执行。
             </span>
           </div>
 
@@ -610,7 +649,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                   <div className="space-y-1">
                     <FileUp className="h-7 w-7 mx-auto text-muted-foreground" />
                     <div className="text-sm text-foreground">点击选择文件，或将文件拖拽到这里</div>
-                    <div className="text-[11px] text-muted-foreground">单文件上限 32MB，通过 SFTP 并发上传到各节点</div>
+                    <div className="text-[11px] text-muted-foreground">单文件上限 5GB，大文件自动分片上传到服务端后并发下发</div>
                   </div>
                 )}
               </div>
@@ -648,6 +687,30 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                 </div>
               </div>
 
+              {/* 上传进度 */}
+              {preparing && uploadStage && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-muted-foreground">{uploadStage}</span>
+                    <span className="font-mono font-bold text-foreground">{uploadProgress}%</span>
+                  </div>
+                  <div className="h-1.5 w-full bg-muted rounded-full overflow-hidden">
+                    <div className="h-full bg-primary transition-all duration-300" style={{ width: `${uploadProgress}%` }} />
+                  </div>
+                </div>
+              )}
+
+              {/* 上传后路径提示与 $file 变量 */}
+              <div className="text-[11px] text-muted-foreground bg-muted/30 border border-border rounded-md px-3 py-2 leading-relaxed">
+                上传后路径：
+                <code className="font-mono text-foreground">
+                  {`${(remoteDir || '/tmp').replace(/\/+$/, '')}/${(remoteName || file?.name || 'filename')}`}
+                </code>
+                <br />
+                可在「上传成功后执行命令」中用 <code className="font-mono text-primary">$file</code> 引用该文件，例如：
+                <code className="font-mono"> chmod +x $file &amp;&amp; bash $file</code>
+              </div>
+
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] text-muted-foreground">上传成功后执行命令 (可选)</span>
@@ -671,11 +734,11 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                   rows={2}
                   value={postCommand}
                   onChange={(e) => setPostCommand(e.target.value)}
-                  placeholder="例如：chmod +x /tmp/deploy.sh && bash /tmp/deploy.sh"
+                  placeholder="例如：chmod +x $file && bash $file"
                   className="w-full px-3 py-2 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary resize-y"
                 />
                 <p className="text-[11px] text-muted-foreground">
-                  仅当文件上传成功后才执行该命令；若上传失败将自动跳过，不会执行任何后续操作。
+                  仅当文件上传成功后才执行该命令；若上传失败将自动跳过。命令中可使用 <code className="font-mono text-primary">$file</code> 表示上传后的完整路径。
                 </p>
               </div>
 

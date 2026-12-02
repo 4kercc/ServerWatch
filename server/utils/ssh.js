@@ -1,5 +1,6 @@
 const { Client } = require('ssh2')
 const path = require('path')
+const fs = require('fs')
 
 // 单机输出上限，防止恶意/异常命令把内存打爆
 const MAX_OUTPUT_CHARS = 256 * 1024
@@ -156,8 +157,10 @@ function uploadToNode(node, options, timeoutSec = 30) {
 
   const filename = String((options && options.filename) || '')
   const data = (options && options.data) || Buffer.alloc(0)
+  const localPath = String((options && options.localPath) || '')
   const remoteDir = path.posix.normalize(String((options && options.remoteDir) || '/tmp'))
   const mode = Number.isInteger(options && options.mode) ? options.mode : 0o644
+  let expectedSize = parseInt(options && options.size, 10) || data.length
 
   const promise = new Promise((resolve) => {
     const startedAt = Date.now()
@@ -172,7 +175,7 @@ function uploadToNode(node, options, timeoutSec = 30) {
         output: output || '',
         error: error || '',
         duration_ms: Date.now() - startedAt,
-        bytes: data.length
+        bytes: expectedSize
       })
     }
 
@@ -184,7 +187,16 @@ function uploadToNode(node, options, timeoutSec = 30) {
       return finish('error', '', '未配置 SSH 凭据，请先在该节点的编辑页填写密码或私钥')
     }
     if (!filename) return finish('error', '', '缺少目标文件名')
-    if (!data.length) return finish('error', '', '文件内容为空')
+    if (!data.length && !localPath) return finish('error', '', '文件内容为空')
+    if (localPath) {
+      try {
+        const st = fs.statSync(localPath)
+        if (!st.size) return finish('error', '', '文件内容为空')
+        expectedSize = st.size
+      } catch (e) {
+        return finish('error', '', '读取本地文件失败: ' + e.message)
+      }
+    }
 
     const conn = {
       host,
@@ -217,6 +229,34 @@ function uploadToNode(node, options, timeoutSec = 30) {
           if (dirErr) return finish('error', '', '创建远端目录失败: ' + dirErr.message)
 
           const remotePath = path.posix.join(remoteDir, filename)
+
+          // 回读远端文件大小，确保传输完整
+          const verify = () => {
+            if (finished) return
+            sftp.stat(remotePath, (statErr, stats) => {
+              if (finished) return
+              if (statErr) return finish('success', `已上传 → ${remotePath}`)
+              if (stats.size !== expectedSize) {
+                return finish('error', '', `文件大小校验失败: 本地 ${expectedSize} 字节 / 远端 ${stats.size} 字节`)
+              }
+              finish('success', `已上传 ${expectedSize} 字节 → ${remotePath} (${mode.toString(8).padStart(4, '0')})`)
+            })
+          }
+
+          // 大文件走 fastPut 流式传输，避免把 5GB 文件读入内存
+          if (localPath) {
+            sftp.fastPut(localPath, remotePath, {
+              mode,
+              concurrency: 16,
+              chunkSize: 32768
+            }, (putErr) => {
+              if (finished) return
+              if (putErr) return finish('error', '', '写入远端文件失败: ' + putErr.message)
+              verify()
+            })
+            return
+          }
+
           let writeStream
           try {
             writeStream = sftp.createWriteStream(remotePath, { mode })
@@ -225,18 +265,7 @@ function uploadToNode(node, options, timeoutSec = 30) {
           }
 
           writeStream.on('error', (e) => finish('error', '', '写入远端文件失败: ' + e.message))
-          writeStream.on('close', () => {
-            if (finished) return
-            // 回读远端文件大小，确保传输完整
-            sftp.stat(remotePath, (statErr, stats) => {
-              if (finished) return
-              if (statErr) return finish('success', `已上传 → ${remotePath}`)
-              if (stats.size !== data.length) {
-                return finish('error', '', `文件大小校验失败: 本地 ${data.length} 字节 / 远端 ${stats.size} 字节`)
-              }
-              finish('success', `已上传 ${data.length} 字节 → ${remotePath} (${mode.toString(8).padStart(4, '0')})`)
-            })
-          })
+          writeStream.on('close', verify)
           writeStream.end(data)
         })
       })

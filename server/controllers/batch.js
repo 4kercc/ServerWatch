@@ -9,11 +9,21 @@ const { execOnNode, uploadToNode } = require('../utils/ssh')
 const MAX_TARGETS = 500
 const MAX_COMMAND_LENGTH = 8000
 const MAX_CONCURRENCY = 8
-const MAX_UPLOAD_BYTES = 32 * 1024 * 1024 // 单个文件最大 32MB
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024 // 单个文件最大 5GB (分片上传)
+const MAX_BASE64_BYTES = 32 * 1024 * 1024 // 兼容旧 base64 JSON 通道时的上限
+const MAX_CHUNK_BYTES = 32 * 1024 * 1024 // 单个分片上限
 const TASK_POLL_INTERVAL = 1000
 const TASK_FILE_DIR = path.resolve(process.cwd(), 'task_files')
+const UPLOAD_TMP_DIR = path.join(TASK_FILE_DIR, '.uploads')
+
+// 分片上传会话: token -> { filename, size, path, received, createdAt }
+const pendingUploads = new Map()
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function shq(value) {
+  return "'" + String(value == null ? '' : value).replace(/'/g, "'\\''") + "'"
+}
 
 function parseTimeout(value, fallback) {
   let timeout = parseInt(value, 10)
@@ -61,6 +71,10 @@ function normalizeUploadRequest(body) {
     remoteDir,
     fileMode,
     data,
+    // 分片上传完成后由 /api/batch/file/finish 返回的下载令牌
+    fileToken: String(body.file_token || '').trim(),
+    localPath: '',
+    size: 0,
     // 上传成功后的后续部署命令 (可选)：上传失败时自动跳过
     command: String(body.command || '').trim(),
     commandTimeout: parseTimeout(body.command_timeout, 10),
@@ -68,6 +82,17 @@ function normalizeUploadRequest(body) {
     transport: parseMode(body.transport),
     hasTraversal: rawDir.split('/').includes('..')
   }
+}
+
+function remotePathOf(req) {
+  return path.posix.join(req.remoteDir || '/tmp', req.filename || 'file')
+}
+
+// 在后续命令前注入 $file 变量，指向上传后的远端完整路径
+function injectFileVar(command, remotePath) {
+  const cmd = String(command || '').trim()
+  if (!cmd) return ''
+  return 'file=' + shq(remotePath) + '; export file; ' + cmd
 }
 
 // 按 index_id 或原始 token id 解析节点，保持用户勾选顺序并去重
@@ -231,14 +256,14 @@ function validateUpload(ctx, req) {
     ctx.body = { status: 400, message: '远端目录不允许包含 .. 路径' }
     return false
   }
-  if (!req.data.length) {
+  if (!req.size) {
     ctx.status = 400
-    ctx.body = { status: 400, message: '文件内容为空或 base64 解析失败' }
+    ctx.body = { status: 400, message: '文件内容为空或尚未完成上传' }
     return false
   }
-  if (req.data.length > MAX_UPLOAD_BYTES) {
+  if (req.size > MAX_UPLOAD_BYTES) {
     ctx.status = 400
-    ctx.body = { status: 400, message: `单个文件不能超过 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB` }
+    ctx.body = { status: 400, message: `单个文件不能超过 ${MAX_UPLOAD_BYTES / 1024 / 1024 / 1024}GB` }
     return false
   }
   if (req.command.length > MAX_COMMAND_LENGTH) {
@@ -380,19 +405,73 @@ async function runBatch(nodes, executeFactory) {
 }
 
 // 文件下发时按需落盘一次，供所有探针节点凭 token 下载
-function prepareSharedFile(req, batchId) {
+// 解析上传文件：分片上传令牌或旧 base64 内容，统一落盘并返回本地路径
+async function resolveUploadFile(ctx, req, batchId) {
+  if (req.fileToken) {
+    const meta = await taskService.getFile(req.fileToken)
+    if (!meta || !meta.path || !fs.existsSync(meta.path)) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '上传文件不存在或已过期，请重新上传' }
+      return false
+    }
+    req.localPath = meta.path
+    req.size = meta.size
+    if (!req.filename) req.filename = meta.filename
+    return true
+  }
+
+  if (!req.data.length) {
+    ctx.status = 400
+    ctx.body = { status: 400, message: '文件内容为空或 base64 解析失败' }
+    return false
+  }
+  if (req.data.length > MAX_BASE64_BYTES) {
+    ctx.status = 413
+    ctx.body = { status: 413, message: 'base64 通道单文件不能超过 32MB，请使用分片上传' }
+    return false
+  }
+
   fs.mkdirSync(TASK_FILE_DIR, { recursive: true })
-  const fileToken = crypto.randomBytes(16).toString('hex')
-  const filePath = path.join(TASK_FILE_DIR, fileToken + '.bin')
+  const token = crypto.randomBytes(16).toString('hex')
+  const filePath = path.join(TASK_FILE_DIR, token + '.bin')
   fs.writeFileSync(filePath, req.data)
-  taskService.createFile({
-    token: fileToken,
+  await taskService.createFile({
+    token,
     filename: req.filename,
     filePath,
     size: req.data.length,
     batchId
   })
-  return { token: fileToken, size: req.data.length }
+  req.fileToken = token
+  req.localPath = filePath
+  req.size = req.data.length
+  return true
+}
+
+// 读取原始请求流并追加写入分片文件
+function appendRequestBody(req, filePath, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const ws = fs.createWriteStream(filePath, { flags: 'a' })
+    let received = 0
+    let failed = false
+    const fail = (err) => {
+      if (failed) return
+      failed = true
+      try { ws.destroy() } catch (e) {}
+      reject(err)
+    }
+    req.on('data', (chunk) => {
+      received += chunk.length
+      if (received > maxBytes) {
+        req.destroy()
+        fail(new Error('分片大小超过限制'))
+      }
+    })
+    req.on('error', fail)
+    ws.on('error', fail)
+    ws.on('finish', () => { if (!failed) resolve(received) })
+    req.pipe(ws)
+  })
 }
 
 function makeExecFactory(command, timeoutSec, transport, batchId) {
@@ -418,7 +497,7 @@ function makeExecFactory(command, timeoutSec, transport, batchId) {
 }
 
 // SSH 文件上传 + 上传成功后执行部署命令 (上传失败自动跳过命令)
-function sshUploadExecHandle(node, req) {
+function sshUploadExecHandle(node, req, effectiveCommand) {
   let cancelled = false
   let current = null
 
@@ -426,6 +505,8 @@ function sshUploadExecHandle(node, req) {
     const up = uploadToNode(node, {
       filename: req.filename,
       data: req.data,
+      localPath: req.localPath,
+      size: req.size,
       remoteDir: req.remoteDir,
       mode: req.fileMode
     }, req.timeout)
@@ -434,9 +515,9 @@ function sshUploadExecHandle(node, req) {
     if (cancelled) return { ...ur, status: 'cancelled', error: '任务已被手动中断' }
 
     // 上传失败或未配置后续命令：直接返回上传结果，不执行任何后续操作
-    if (ur.status !== 'success' || !req.command) return ur
+    if (ur.status !== 'success' || !effectiveCommand) return ur
 
-    const ex = execOnNode(node, req.command, req.commandTimeout)
+    const ex = execOnNode(node, effectiveCommand, req.commandTimeout)
     current = ex
     const er = await ex.promise
     if (cancelled) return { ...er, status: 'cancelled', error: '任务已被手动中断' }
@@ -460,11 +541,8 @@ function sshUploadExecHandle(node, req) {
 }
 
 function makeUploadFactory(req, transport, batchId) {
-  let sharedFile = null
-  const ensureSharedFile = () => {
-    if (!sharedFile) sharedFile = prepareSharedFile(req, batchId)
-    return sharedFile
-  }
+  const remotePath = remotePathOf(req)
+  const effectiveCommand = injectFileVar(req.command, remotePath)
 
   return async (node) => {
     const picked = resolveTransport(node, transport)
@@ -472,7 +550,6 @@ function makeUploadFactory(req, transport, batchId) {
       return { transport: 'none', handle: resolvedHandle(failedResult(picked.error)) }
     }
     if (picked.transport === 'agent') {
-      const file = ensureSharedFile()
       return {
         transport: 'agent',
         handle: createAgentTaskHandle(node, {
@@ -481,17 +558,17 @@ function makeUploadFactory(req, transport, batchId) {
             filename: req.filename,
             remoteDir: req.remoteDir,
             mode: req.fileMode,
-            size: req.data.length,
-            fileToken: file.token,
-            command: req.command,
+            size: req.size,
+            fileToken: req.fileToken,
+            command: effectiveCommand,
             commandTimeout: req.commandTimeout
           }
-        }, req.timeout, batchId, 600)
+        }, req.timeout, batchId, req.timeout > 0 ? Math.max(req.timeout * 2, 600) : 7200)
       }
     }
     return {
       transport: 'ssh',
-      handle: sshUploadExecHandle(node, req)
+      handle: sshUploadExecHandle(node, req, effectiveCommand)
     }
   }
 }
@@ -543,7 +620,7 @@ module.exports = {
   // 同步批量文件下发：SFTP / 探针文件通道上传完成后汇总
   async upload(ctx) {
     const req = normalizeUploadRequest(ctx.request.body)
-    if (!validateTargets(ctx, req.ids) || !validateUpload(ctx, req)) return
+    if (!validateTargets(ctx, req.ids)) return
 
     const nodes = await resolveNodes(req.ids)
     if (!nodes.length) {
@@ -553,6 +630,9 @@ module.exports = {
     }
 
     const batchId = 'u_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
+    if (!(await resolveUploadFile(ctx, req, batchId))) return
+    if (!validateUpload(ctx, req)) return
+
     const { results, success, error } = await runBatch(nodes, makeUploadFactory(req, req.transport, batchId))
 
     ctx.body = {
@@ -565,7 +645,7 @@ module.exports = {
   // 流式批量文件下发 (SSE)：每台机器上传完成即推送
   async uploadStream(ctx) {
     const req = normalizeUploadRequest(ctx.request.body)
-    if (!validateTargets(ctx, req.ids) || !validateUpload(ctx, req)) return
+    if (!validateTargets(ctx, req.ids)) return
 
     const nodes = await resolveNodes(req.ids)
     if (!nodes.length) {
@@ -575,11 +655,139 @@ module.exports = {
     }
 
     const batchId = 'u_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
+    if (!(await resolveUploadFile(ctx, req, batchId))) return
+    if (!validateUpload(ctx, req)) return
+
     await streamOperation(
       ctx,
       nodes,
-      { filename: req.filename, remote_dir: req.remoteDir, bytes: req.data.length, timeout: req.timeout, transport: req.transport },
+      { filename: req.filename, remote_dir: req.remoteDir, bytes: req.size, timeout: req.timeout, transport: req.transport },
       makeUploadFactory(req, req.transport, batchId)
     )
+  },
+
+  // ============ 大文件分片上传 (支持最大 5GB) ============
+  // 1) 初始化上传会话
+  async fileInit(ctx) {
+    const body = ctx.request.body || {}
+    const filename = String(body.filename || '').replace(/\\/g, '/').split('/').pop().trim()
+    const size = parseInt(body.size, 10) || 0
+
+    if (!filename || filename.length > 255) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '文件名无效' }
+      return
+    }
+    if (size <= 0) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '文件大小无效或文件为空' }
+      return
+    }
+    if (size > MAX_UPLOAD_BYTES) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: `单个文件不能超过 ${MAX_UPLOAD_BYTES / 1024 / 1024 / 1024}GB` }
+      return
+    }
+
+    fs.mkdirSync(UPLOAD_TMP_DIR, { recursive: true })
+    const token = crypto.randomBytes(16).toString('hex')
+    const partPath = path.join(UPLOAD_TMP_DIR, token + '.part')
+    fs.writeFileSync(partPath, Buffer.alloc(0))
+    pendingUploads.set(token, { filename, size, path: partPath, received: 0, createdAt: Date.now() })
+
+    ctx.body = {
+      status: 0,
+      message: '',
+      data: { token, chunk_size: MAX_CHUNK_BYTES, size }
+    }
+  },
+
+  // 2) 顺序上传分片 (application/octet-stream 原始字节)
+  async fileChunk(ctx) {
+    const token = String(ctx.query.token || '')
+    const state = pendingUploads.get(token)
+    if (!state) {
+      ctx.status = 404
+      ctx.body = { status: 404, message: '上传会话不存在或已过期，请重新上传' }
+      return
+    }
+
+    const offset = parseInt(ctx.query.offset, 10) || 0
+    if (offset !== state.received) {
+      ctx.status = 409
+      ctx.body = { status: 409, message: '分片顺序不一致', data: { expected: state.received } }
+      return
+    }
+
+    const contentLength = parseInt(ctx.get('content-length') || '0', 10) || 0
+    if (contentLength > MAX_CHUNK_BYTES) {
+      ctx.status = 413
+      ctx.body = { status: 413, message: '单个分片不能超过 32MB' }
+      return
+    }
+    if (state.received + contentLength > state.size) {
+      ctx.status = 413
+      ctx.body = { status: 413, message: '上传内容超过声明的文件大小' }
+      return
+    }
+
+    const remain = state.size - state.received
+    let received = 0
+    try {
+      received = await appendRequestBody(ctx.req, state.path, Math.min(MAX_CHUNK_BYTES, remain))
+    } catch (e) {
+      // 回滚本次写入的残缺分片，保证下次重试从正确偏移继续
+      try { fs.truncateSync(state.path, state.received) } catch (err) {}
+      ctx.status = 400
+      ctx.body = { status: 400, message: e.message || '分片写入失败' }
+      return
+    }
+
+    state.received += received
+    ctx.body = {
+      status: 0,
+      message: '',
+      data: { received: state.received, size: state.size }
+    }
+  },
+
+  // 3) 完成上传，登记为可下发文件
+  async fileFinish(ctx) {
+    const body = ctx.request.body || {}
+    const token = String(body.token || '')
+    const state = pendingUploads.get(token)
+    if (!state) {
+      ctx.status = 404
+      ctx.body = { status: 404, message: '上传会话不存在或已过期，请重新上传' }
+      return
+    }
+    if (state.received !== state.size) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: `文件未上传完整 (${state.received}/${state.size} 字节)` }
+      return
+    }
+
+    const fileToken = crypto.randomBytes(16).toString('hex')
+    const finalPath = path.join(TASK_FILE_DIR, fileToken + '.bin')
+    try {
+      fs.renameSync(state.path, finalPath)
+    } catch (e) {
+      fs.copyFileSync(state.path, finalPath)
+      try { fs.unlinkSync(state.path) } catch (err) {}
+    }
+    await taskService.createFile({
+      token: fileToken,
+      filename: state.filename,
+      filePath: finalPath,
+      size: state.size,
+      batchId: ''
+    })
+    pendingUploads.delete(token)
+
+    ctx.body = {
+      status: 0,
+      message: '',
+      data: { file_token: fileToken, filename: state.filename, size: state.size }
+    }
   }
 }

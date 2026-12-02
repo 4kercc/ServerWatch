@@ -48,6 +48,7 @@ module.exports = {
         key,
         ttl_days: DISCOVER_TTL_MS / (24 * 60 * 60 * 1000),
         push_url: ctx.origin + '/client/push/' + key,
+        install_url: ctx.origin + '/client/install/' + key,
         install_command: 'wget --no-check-certificate -qO- ' + ctx.origin + '/client/install/' + key + ' | bash',
         nodes: data,
         banned: banned

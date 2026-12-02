@@ -1,8 +1,11 @@
 const fs = require('fs')
+const path = require('path')
 const sqlite = require('../utils/db/sqlite')
 
 const RUNNING_STALE_MS = 120 * 1000 // 探针执行中的任务超过该时长未回传则重新排队
 const MAX_ATTEMPTS = 2
+const TASK_FILE_DIR = path.resolve(process.cwd(), 'task_files')
+const UPLOAD_TMP_DIR = path.join(TASK_FILE_DIR, '.uploads')
 
 function parseRow(row) {
   if (!row) return null
@@ -45,10 +48,14 @@ module.exports = {
     const now = Date.now()
 
     const stale = sqlite.queryAll(
-      "SELECT id, attempts FROM node_tasks WHERE node_id = ? AND status = 'running' AND started_at > 0 AND started_at < ?",
-      [String(nodeId), now - RUNNING_STALE_MS]
+      "SELECT id, attempts, type FROM node_tasks WHERE node_id = ? AND status = 'running' AND started_at > 0 AND started_at < ?",
+      [String(nodeId), now - 24 * 3600 * 1000]
     )
     for (const t of stale) {
+      // 文件任务可能传输数 GB，允许更长的执行窗口
+      const limit = t.type === 'upload' ? 6 * 3600 * 1000 : RUNNING_STALE_MS
+      const row = sqlite.queryOne('SELECT started_at FROM node_tasks WHERE id = ?', [t.id])
+      if (!row || now - row.started_at < limit) continue
       if ((t.attempts || 0) >= MAX_ATTEMPTS) {
         sqlite.execute(
           "UPDATE node_tasks SET status = 'error', error = ?, finished_at = ? WHERE id = ?",
@@ -145,6 +152,19 @@ module.exports = {
       try { if (f.path) fs.unlinkSync(f.path) } catch (e) {}
     }
     sqlite.execute('DELETE FROM task_files WHERE created_at < ?', [cutoff])
+
+    // 清理未完成分片上传残留的 .part 文件
+    try {
+      if (fs.existsSync(UPLOAD_TMP_DIR)) {
+        for (const name of fs.readdirSync(UPLOAD_TMP_DIR)) {
+          const p = path.join(UPLOAD_TMP_DIR, name)
+          try {
+            if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p)
+          } catch (e) {}
+        }
+      }
+    } catch (e) {}
+
     return files.length
   }
 }

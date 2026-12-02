@@ -125,7 +125,7 @@ fi
     const postExecBlock = postCmd ? `
     __SW_CMD=$(printf '%s' "$__SW_CMD_B64" | base64 -d 2>/dev/null)
 ${postCmdTimeoutLine}
-    __SW_COUT=$(\${__SW_CTO:-} bash -c "$__SW_CMD" 2>&1)
+    __SW_COUT=$(\${SW_SUDO:-} \${__SW_CTO:-} bash -c "$__SW_CMD" 2>&1)
     __SW_RC=$?
     __SW_COUT=$(printf '%s' "$__SW_COUT" | head -c ${MAX_TASK_OUTPUT_CHARS})
     __SW_OUT="$__SW_OUT
@@ -144,18 +144,18 @@ __SW_URL=${shq(fileUrl)}
 __SW_CMD_B64=${shq(postCmdB64)}
 __SW_PHASE="upload"
 __SW_TMP="$SW_DIR/.taskfile.${taskId}"
-mkdir -p "$(dirname "$__SW_DEST")" 2>/dev/null
+\${SW_SUDO:-} mkdir -p "$(dirname "$__SW_DEST")" 2>/dev/null
 if command -v curl >/dev/null 2>&1; then
-  curl -s -f -k --max-time 600 -o "$__SW_TMP" "$__SW_URL"; __SW_RC=$?
+  curl -s -f -k --max-time 7200 -o "$__SW_TMP" "$__SW_URL"; __SW_RC=$?
 elif command -v wget >/dev/null 2>&1; then
-  wget -q -O "$__SW_TMP" -T 600 --no-check-certificate "$__SW_URL"; __SW_RC=$?
+  wget -q -O "$__SW_TMP" -T 7200 --no-check-certificate "$__SW_URL"; __SW_RC=$?
 else
   __SW_RC=127
 fi
 if [ "$__SW_RC" = "0" ] && [ -f "$__SW_TMP" ]; then
   __SW_SIZE=$(wc -c < "$__SW_TMP" | tr -d ' ')
-  if mkdir -p "$(dirname "$__SW_DEST")" 2>/dev/null && mv -f "$__SW_TMP" "$__SW_DEST" 2>/dev/null; then
-    chmod ${mode} "$__SW_DEST" 2>/dev/null
+  if \${SW_SUDO:-} mkdir -p "$(dirname "$__SW_DEST")" 2>/dev/null && \${SW_SUDO:-} mv -f "$__SW_TMP" "$__SW_DEST" 2>/dev/null; then
+    \${SW_SUDO:-} chmod ${mode} "$__SW_DEST" 2>/dev/null
     __SW_STATUS="success"
     __SW_OUT="已上传 $__SW_SIZE 字节 → $__SW_DEST"${postExecBlock}
   else
@@ -187,7 +187,7 @@ rm -f "$__SW_TMP" 2>/dev/null
 __SW_TASK_ID=${taskId}
 ${timeoutPrefix}
 __SW_CMD=$(printf '%s' ${shq(cmdB64)} | base64 -d 2>/dev/null)
-__SW_OUT=$(\${__SW_TO:-} bash -c "$__SW_CMD" 2>&1)
+__SW_OUT=$(\${SW_SUDO:-} \${__SW_TO:-} bash -c "$__SW_CMD" 2>&1)
 __SW_RC=$?
 if [ "$__SW_RC" = "124" ]; then
   __SW_STATUS="timeout"
@@ -359,7 +359,7 @@ module.exports = {
   },
 
   async update(ctx){
-    let {token , data , ver} = ctx.request.body || {}
+    let {token , data , ver , sudo} = ctx.request.body || {}
 
     let doc = await service.hasNode( token )
     if(doc){
@@ -371,6 +371,8 @@ module.exports = {
       let snapshot = parseSnapshot(data)
       // 探针版本号 (新探针携带；旧探针缺省 0，用于判断是否支持任务通道)
       snapshot.agent_version = parseInt(ver, 10) || 0
+      // sudo 任务模式：1 表示探针任务通过 sudo -n 以 root 执行
+      snapshot.agent_sudo = parseInt(sudo, 10) === 1 ? 1 : 0
       await service.record(token , snapshot)
 
       // 心跳响应顺带下发一条待执行任务：探针识别 #SERVERWATCH-TASK 前缀后 eval 执行

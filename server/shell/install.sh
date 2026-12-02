@@ -10,13 +10,39 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-# 2. Base64 编码辅助函数
+# 2. 解析安装参数
+#   --user <name>  指定探针运行用户 (默认 monitor；root 登录被禁用时可指定已有 sudo 用户，如 debian)
+#   --sudo         开启 sudo 任务模式：服务端下发的命令/文件操作通过 sudo -n 以 root 执行
+MONITOR_USER="monitor"
+USE_SUDO=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --user)
+      [ -n "$2" ] && MONITOR_USER="$2"
+      shift 2
+      ;;
+    --user=*)
+      MONITOR_USER="${1#*=}"
+      shift
+      ;;
+    --sudo)
+      USE_SUDO=1
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+[ -z "$MONITOR_USER" ] && MONITOR_USER="monitor"
+
+# 3. Base64 编码辅助函数
 function base ()
 {
   echo "$1" | tr -d '\n' | base64 | tr -d '=' | tr -d '\n' | sed 's/\//%2F/g' | sed 's/\+/%2B/g'
 }
 
-# 3. 依赖安装与检测
+# 4. 依赖安装与检测
 if [ -n "$(command -v apt-get)" ]; then
   if [ -z "$(command -v crontab)" ]; then
     apt-get -y update >/dev/null 2>&1
@@ -56,23 +82,33 @@ if [ -z "$(ps -Al 2>/dev/null | grep cron | grep -v grep)" ]; then
   fi
 fi
 
-# 4. 创建专用无登录权限的系统用户 monitor (禁止 Shell 登录，专属目录 /home/monitor 或 /opt/serverwatch)
-MONITOR_USER="monitor"
+# 5. 准备探针运行用户
+#   默认 monitor：创建为无登录权限的隔离用户
+#   自定义用户 (如 debian)：保留其现有 Shell 与密码状态，仅复用其身份与家目录
 SW_DIR="/home/monitor/.serverwatch"
 
-# 如果已存在 monitor 用户，确保其禁止交互式登录
 if id "$MONITOR_USER" >/dev/null 2>&1; then
-  usermod -s /usr/sbin/nologin "$MONITOR_USER" 2>/dev/null || usermod -s /sbin/nologin "$MONITOR_USER" 2>/dev/null || true
+  if [ "$MONITOR_USER" = "monitor" ]; then
+    # 内置 monitor 用户强制禁止交互式登录
+    usermod -s /usr/sbin/nologin "$MONITOR_USER" 2>/dev/null || usermod -s /sbin/nologin "$MONITOR_USER" 2>/dev/null || true
+  fi
 else
-  # 创建无登录权限的系统用户
-  useradd -m -s /usr/sbin/nologin "$MONITOR_USER" 2>/dev/null || \
-  useradd -m -s /sbin/nologin "$MONITOR_USER" 2>/dev/null || \
-  useradd -m -s /bin/false "$MONITOR_USER" 2>/dev/null || true
+  if [ "$USE_SUDO" = "1" ]; then
+    # 需要 sudo 的用户保留可用的登录 Shell
+    useradd -m -s /bin/bash "$MONITOR_USER" 2>/dev/null || true
+  else
+    # 创建无登录权限的系统用户
+    useradd -m -s /usr/sbin/nologin "$MONITOR_USER" 2>/dev/null || \
+    useradd -m -s /sbin/nologin "$MONITOR_USER" 2>/dev/null || \
+    useradd -m -s /bin/false "$MONITOR_USER" 2>/dev/null || true
+  fi
 fi
 
-# 确保 monitor 用户账号与密码状态为永久有效 (防御某些安全加固系统默认的密码老化策略)
-chage -E -1 -M 99999 -m 0 -W 0 "$MONITOR_USER" 2>/dev/null || true
-passwd -l "$MONITOR_USER" 2>/dev/null || true
+# 仅内置 monitor 用户执行账号永不过期与密码锁定，避免影响真实用户
+if [ "$MONITOR_USER" = "monitor" ]; then
+  chage -E -1 -M 99999 -m 0 -W 0 "$MONITOR_USER" 2>/dev/null || true
+  passwd -l "$MONITOR_USER" 2>/dev/null || true
+fi
 
 # 获取 monitor 用户的实际家目录
 USER_HOME=$(getent passwd "$MONITOR_USER" | cut -d: -f6)
@@ -80,12 +116,30 @@ if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then
   SW_DIR="$USER_HOME/.serverwatch"
 fi
 
-# 5. 清除旧残留并创建探针目录
+# 6. 清除旧残留并创建探针目录
 rm -Rf "$SW_DIR" 2>/dev/null || true
-crontab -u "$MONITOR_USER" -r 2>/dev/null || true
+if [ "$MONITOR_USER" = "monitor" ]; then
+  crontab -u "$MONITOR_USER" -r 2>/dev/null || true
+else
+  # 自定义用户：仅移除本探针的 cron 行，保留该用户已有任务
+  crontab -u "$MONITOR_USER" -l 2>/dev/null | grep -v "$SW_DIR" | crontab -u "$MONITOR_USER" - 2>/dev/null || true
+fi
 crontab -l 2>/dev/null | grep -v "/etc/serverwatch" | grep -v "$SW_DIR" | crontab - 2>/dev/null || true
 
 mkdir -p "$SW_DIR"
+
+# sudo 任务模式标记：agent 检测到该文件后，命令与文件操作均通过 sudo -n 以 root 执行
+if [ "$USE_SUDO" = "1" ]; then
+  echo "1" > "$SW_DIR/sudo.mode"
+  if command -v sudo >/dev/null 2>&1; then
+    if ! su -s /bin/bash -c "sudo -n true" "$MONITOR_USER" >/dev/null 2>&1; then
+      echo -e "|\n|   [Warning] 用户 $MONITOR_USER 未配置免密 sudo (NOPASSWD)，任务通道将无法获得 root 权限。"
+      echo -e "|   请执行: echo '$MONITOR_USER ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/serverwatch && chmod 440 /etc/sudoers.d/serverwatch\n|"
+    fi
+  else
+    echo -e "|\n|   [Warning] 目标机未安装 sudo，任务通道将以普通用户权限执行。\n|"
+  fi
+fi
 
 # 6. 获取一次地理位置与 IP 基础元数据 (带 3 秒严格超时与多源备用解析)
 meta=""
@@ -104,11 +158,14 @@ if [ -f "$SW_DIR/agent.sh" ]; then
   chmod +x "$SW_DIR/agent.sh"
   echo "__TOKEN__" > "$SW_DIR/token.log"
 
-  # 7. 配置 monitor 用户的专属 crontab 调度
+  # 7. 配置运行用户的专属 crontab 调度
   interval=__INTERVAL__
 
-  # 写入 monitor 用户的独立 cron 任务
+  # 保留用户已有 cron 任务，仅替换本探针相关行后追加新的调度
   CRON_TMP=$(mktemp)
+  if [ "$MONITOR_USER" != "monitor" ]; then
+    crontab -u "$MONITOR_USER" -l 2>/dev/null | grep -v "$SW_DIR" > "$CRON_TMP" || true
+  fi
   for x in "${interval[@]}"
   do
     echo "$x bash $SW_DIR/agent.sh > $SW_DIR/cron.log 2>&1" >> "$CRON_TMP"
@@ -118,10 +175,11 @@ if [ -f "$SW_DIR/agent.sh" ]; then
   rm -f "$CRON_TMP"
 
   # 8. 设置严格的文件所有权与权限 (仅 monitor 用户可读写执行)
-  chown -R "$MONITOR_USER":"$MONITOR_USER" "$SW_DIR"
+  chown -R "$MONITOR_USER": "$SW_DIR"
   chmod 700 "$SW_DIR"
   chmod 600 "$SW_DIR/token.log"
   chmod 700 "$SW_DIR/agent.sh"
+  [ -f "$SW_DIR/sudo.mode" ] && chmod 600 "$SW_DIR/sudo.mode"
 
   echo -e "|\n|   [Success] ServerWatch agent has been installed safely!"
   echo -e "|   [Security] Running under isolated non-login user: '$MONITOR_USER'"

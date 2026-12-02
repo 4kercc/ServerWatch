@@ -2,8 +2,8 @@
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/bin:$PATH
 
-# 探针版本号：>=2 表示支持服务端任务通道 (心跳响应下发命令/文件任务)
-AGENT_VERSION=2
+# 探针版本号：>=2 表示支持服务端任务通道 (心跳响应下发命令/文件任务)，>=3 支持 sudo 任务模式
+AGENT_VERSION=3
 
 # 智能判断工作目录：优先 monitor 用户的隔离目录
 if [ -f "$HOME/.serverwatch/token.log" ]; then
@@ -21,6 +21,17 @@ if [ -f "$SW_DIR/token.log" ]; then
 else
   echo "Error: Token is missing."
   exit 1
+fi
+
+# sudo 任务模式：安装时指定 --sudo 会生成 sudo.mode 标记。
+# 开启后服务端下发的命令/文件操作均通过 sudo -n 执行，从而获得 root 权限。
+SUDO_MODE=0
+SW_SUDO=""
+if [ -f "$SW_DIR/sudo.mode" ]; then
+  SUDO_MODE=1
+  if command -v sudo >/dev/null 2>&1; then
+    SW_SUDO="sudo -n"
+  fi
 fi
 
 # 去收尾空格 取单行
@@ -240,9 +251,9 @@ function update ()
           echo "token switched, syncing via managed channel..." > "$SW_DIR/agent.log"
           # 立即以正式 Token 向托管通道补报一次，实现零中断切换
           if command -v curl >/dev/null 2>&1; then
-            curl -s --max-time 15 -d "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}" -k "__UPDATE_HOST__" > "$SW_DIR/agent.log" 2>&1
+            curl -s --max-time 15 -d "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${SUDO_MODE}" -k "__UPDATE_HOST__" > "$SW_DIR/agent.log" 2>&1
           elif command -v wget >/dev/null 2>&1; then
-            wget -q -o /dev/null -O "$SW_DIR/agent.log" -T 15 --post-data "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}" --no-check-certificate "__UPDATE_HOST__"
+            wget -q -o /dev/null -O "$SW_DIR/agent.log" -T 15 --post-data "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${SUDO_MODE}" --no-check-certificate "__UPDATE_HOST__"
           fi
         fi
         ;;
@@ -256,7 +267,7 @@ function update ()
 
   # ============ 常规托管模式 ============
   data_payload="$(payload)"
-  data_post="token=${token[0]}&data=${data_payload}&ver=${AGENT_VERSION}"
+  data_post="token=${token[0]}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${SUDO_MODE}"
 
   # 上传数据 (优先 curl，备用 wget)，并捕获响应以接收服务端下发的任务脚本
   resp=""
