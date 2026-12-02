@@ -22,6 +22,10 @@ function parseNodeRow(row) {
     push_source: !!row.push_source,
     sync_token: !!row.sync_token,
     hostname: row.hostname || '',
+    ssh_port: row.ssh_port ? parseInt(row.ssh_port) : 22,
+    ssh_user: row.ssh_user || 'root',
+    ssh_password: row.ssh_password || '',
+    ssh_key: row.ssh_key || '',
     time_response: row.time_response,
     time_record: row.time_record,
     created_at: row.created_at || 0,
@@ -79,6 +83,10 @@ const node = {
       data.push_source ? 1 : 0,
       data.sync_token ? 1 : 0,
       data.hostname || '',
+      data.ssh_port ? parseInt(data.ssh_port) : 22,
+      data.ssh_user || 'root',
+      data.ssh_password || '',
+      data.ssh_key || '',
       JSON.stringify(data.snapshot || {}),
       Date.now()
     ]
@@ -87,8 +95,9 @@ const node = {
         id, index_id, label, ip, location, isp, remark, installed, online,
         time_response, time_record, update_interval, record_interval,
         record_limit, recordable, discovered, push_source, sync_token, hostname,
+        ssh_port, ssh_user, ssh_password, ssh_key,
         snapshot, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, params)
     data.index_id = nextIndex
     return data
@@ -185,6 +194,20 @@ const node = {
     return !!row
   },
 
+  // 批量命令下发专用：仅取节点元信息 (含 SSH 凭据，不含历史时序数据)
+  async getNodeMetaById(idOrIndex) {
+    await sqlite.init()
+    let row = null
+    const isNumeric = /^\d+$/.test(String(idOrIndex).trim())
+    if (isNumeric) {
+      row = sqlite.queryOne('SELECT * FROM nodes WHERE index_id = ?', [parseInt(idOrIndex)])
+    }
+    if (!row) {
+      row = sqlite.queryOne('SELECT * FROM nodes WHERE id = ?', [String(idOrIndex)])
+    }
+    return row ? parseNodeRow(row) : null
+  },
+
   async updateNodeById(idOrIndex, data) {
     await sqlite.init()
     let row = null
@@ -220,6 +243,10 @@ const node = {
         push_source = ?,
         sync_token = ?,
         hostname = ?,
+        ssh_port = ?,
+        ssh_user = ?,
+        ssh_password = ?,
+        ssh_key = ?,
         snapshot = ?
       WHERE id = ?
     `, [
@@ -239,6 +266,10 @@ const node = {
       merged.push_source === true || merged.push_source === 1 ? 1 : 0,
       merged.sync_token === true || merged.sync_token === 1 ? 1 : 0,
       merged.hostname || '',
+      merged.ssh_port ? parseInt(merged.ssh_port) : 22,
+      merged.ssh_user || 'root',
+      merged.ssh_password || '',
+      merged.ssh_key || '',
       JSON.stringify(merged.snapshot || {}),
       realId
     ])

@@ -34,6 +34,11 @@ function sanitizeForGuest(nodeItem) {
   delete clone.script
   delete clone.install_script
   delete clone.uninstall_script
+  // 访客模式彻底隐藏 SSH 远程管理凭据与端口信息
+  delete clone.ssh_port
+  delete clone.ssh_user
+  delete clone.ssh_password
+  delete clone.ssh_key
   return clone
 }
 
@@ -75,6 +80,10 @@ module.exports = {
       data = data.map(n => {
         const item = Object.assign({}, n)
         item.route_id = n.index_id || n.id
+        // 列表接口绝不返回密码/私钥明文，仅暴露"是否已配置凭据"供批量下发界面提示
+        item.ssh_ready = Boolean(n.ssh_password || n.ssh_key)
+        delete item.ssh_password
+        delete item.ssh_key
         return item
       })
     }
@@ -105,6 +114,11 @@ module.exports = {
         record_interval: data.record_interval,
         record_limit: data.record_limit,
         recordable: data.recordable,
+        remark: data.remark || '',
+        ssh_port: data.ssh_port || 22,
+        ssh_user: data.ssh_user || 'root',
+        has_ssh_password: Boolean(data.ssh_password),
+        has_ssh_key: Boolean(data.ssh_key),
         uninstall_script: getShell(ctx.origin + '/client/uninstall/' + data.id),
         install_script: getShell(ctx.origin + '/client/install/' + data.id)
       }
@@ -209,6 +223,27 @@ module.exports = {
         form.history = []
       }
 
+      // SSH 凭据更新语义：留空 = 保持原值；勾选 clear_ssh_auth = 主动清空密码与私钥
+      if (form.clear_ssh_auth) {
+        form.ssh_password = ''
+        form.ssh_key = ''
+      } else {
+        if (form.ssh_password === undefined || form.ssh_password === null || form.ssh_password === '') {
+          delete form.ssh_password
+        }
+        if (form.ssh_key === undefined || form.ssh_key === null || form.ssh_key === '') {
+          delete form.ssh_key
+        }
+      }
+      delete form.clear_ssh_auth
+      if (form.ssh_port !== undefined) {
+        const p = parseInt(form.ssh_port)
+        form.ssh_port = (p > 0 && p < 65536) ? p : 22
+      }
+      if (form.ssh_user !== undefined) {
+        form.ssh_user = String(form.ssh_user).trim() || 'root'
+      }
+
       await service.updateNodeById(id, form)
       ctx.body = result
     } else {
@@ -236,6 +271,10 @@ module.exports = {
       location: '',
       isp: '',
       remark: form.remark,
+      ssh_port: (parseInt(form.ssh_port) > 0 && parseInt(form.ssh_port) < 65536) ? parseInt(form.ssh_port) : 22,
+      ssh_user: String(form.ssh_user || '').trim() || 'root',
+      ssh_password: form.ssh_password || '',
+      ssh_key: form.ssh_key || '',
       online: false,
       installed: false,
       time_response: 0,

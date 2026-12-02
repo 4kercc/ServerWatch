@@ -1,0 +1,736 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  X, Terminal, Play, Square, CheckCircle2, XCircle, Clock, Loader2,
+  Download, Search, ShieldCheck, ShieldAlert, Server as ServerIcon,
+  UploadCloud, FileUp, FileText, Trash2
+} from 'lucide-react'
+
+const PRESETS = [
+  { label: '🐧 查看内核版本 (uname -r)', value: 'uname -r' },
+  { label: '🖥️ 查看操作系统发行版本', value: 'cat /etc/os-release || cat /etc/redhat-release' },
+  { label: '💻 查看 CPU 硬件型号', value: "lscpu | grep 'Model name' || grep 'model name' /proc/cpuinfo | head -n 1" },
+  { label: '💾 查看磁盘使用率 (df -h)', value: 'df -h' },
+  { label: '🧠 查看内存使用情况 (free -h)', value: 'free -h' },
+  { label: '⏱️ 查看运行时间与平均负载 (uptime)', value: 'uptime' },
+  { label: '🔌 查看系统监听端口 (ss/netstat)', value: 'ss -tuln || netstat -tuln' },
+  { label: '🚨 查看启动失败的系统服务', value: 'systemctl --failed --no-pager' }
+]
+
+const CMD_TIMEOUT_OPTIONS = [
+  { label: '∞ 无限 (适合安装/长耗时任务)', value: 0 },
+  { label: '3 秒 (极速)', value: 3 },
+  { label: '5 秒 (推荐)', value: 5 },
+  { label: '10 秒 (复杂命令)', value: 10 },
+  { label: '20 秒 (长耗时)', value: 20 },
+  { label: '60 秒', value: 60 }
+]
+
+const UPLOAD_TIMEOUT_OPTIONS = [
+  { label: '10 秒 (小配置文件)', value: 10 },
+  { label: '30 秒 (推荐)', value: 30 },
+  { label: '60 秒', value: 60 },
+  { label: '300 秒 (大文件)', value: 300 },
+  { label: '∞ 无限', value: 0 }
+]
+
+const FILE_MODES = [
+  { label: '0644 普通文件 (默认)', value: '0644' },
+  { label: '0755 可执行脚本', value: '0755' },
+  { label: '0600 敏感配置 (仅所有者)', value: '0600' },
+  { label: '0640 组内可读', value: '0640' }
+]
+
+const MAX_UPLOAD_BYTES = 32 * 1024 * 1024
+
+const STATUS_META = {
+  pending: { text: '等待下发', cls: 'bg-muted text-muted-foreground border-border', icon: Clock },
+  running: { text: '执行中', cls: 'bg-blue-500/10 text-blue-400 border-blue-500/30', icon: Loader2 },
+  success: { text: '成功', cls: 'bg-emerald-500/10 text-emerald-500 border-emerald-500/30', icon: CheckCircle2 },
+  error: { text: '失败', cls: 'bg-red-500/10 text-red-500 border-red-500/30', icon: XCircle },
+  timeout: { text: '超时', cls: 'bg-amber-500/10 text-amber-500 border-amber-500/30', icon: Clock },
+  cancelled: { text: '已中断', cls: 'bg-zinc-500/10 text-zinc-400 border-zinc-500/30', icon: Square }
+}
+
+function nodeKey(n) {
+  return n.index_id || n.id
+}
+
+function formatBytes(n) {
+  if (!n) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(2)} MB`
+}
+
+export default function BatchCommandModal({ open, onClose, nodes = [] }) {
+  const [tab, setTab] = useState('command') // command | file
+  const [selected, setSelected] = useState(() => new Set())
+  const [search, setSearch] = useState('')
+  const [locationFilter, setLocationFilter] = useState('all')
+  const [onlineOnly, setOnlineOnly] = useState(false)
+
+  // 命令下发状态
+  const [preset, setPreset] = useState('')
+  const [timeoutSec, setTimeoutSec] = useState(5)
+  const [command, setCommand] = useState('')
+
+  // 文件下发状态
+  const [file, setFile] = useState(null)
+  const [remoteName, setRemoteName] = useState('')
+  const [remoteDir, setRemoteDir] = useState('/tmp')
+  const [fileMode, setFileMode] = useState('0644')
+  const [uploadTimeout, setUploadTimeout] = useState(30)
+  const [dragOver, setDragOver] = useState(false)
+  const [preparing, setPreparing] = useState(false)
+
+  // 通用运行态
+  const [running, setRunning] = useState(false)
+  const [results, setResults] = useState([])
+  const [summary, setSummary] = useState(null)
+  const [resultSearch, setResultSearch] = useState('')
+  const [error, setError] = useState('')
+  const abortRef = useRef(null)
+  const fileInputRef = useRef(null)
+
+  useEffect(() => {
+    if (open) {
+      setError('')
+      setResults([])
+      setSummary(null)
+      setResultSearch('')
+    }
+  }, [open])
+
+  const switchTab = (next) => {
+    if (running) return
+    setTab(next)
+    setError('')
+    setResults([])
+    setSummary(null)
+    setResultSearch('')
+  }
+
+  const locations = useMemo(() => {
+    const set = new Set()
+    nodes.forEach(n => { if (n.location) set.add(n.location) })
+    return Array.from(set).sort()
+  }, [nodes])
+
+  const filteredNodes = useMemo(() => {
+    return nodes.filter(n => {
+      if (locationFilter !== 'all' && (n.location || '') !== locationFilter) return false
+      if (onlineOnly && !n.online) return false
+      if (search) {
+        const kw = search.toLowerCase()
+        const hay = `${n.label || ''} ${n.ip || ''} ${n.location || ''} ${n.isp || ''}`.toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+  }, [nodes, locationFilter, onlineOnly, search])
+
+  const toggle = (key) => {
+    setSelected(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const selectAll = (checked) => {
+    setSelected(prev => {
+      const next = new Set(prev)
+      filteredNodes.forEach(n => {
+        const k = nodeKey(n)
+        if (checked) next.add(k)
+        else next.delete(k)
+      })
+      return next
+    })
+  }
+
+  const selectOnline = () => {
+    setSelected(prev => {
+      const next = new Set(prev)
+      filteredNodes.forEach(n => { if (n.online) next.add(nodeKey(n)) })
+      return next
+    })
+  }
+
+  const applyPreset = (value) => {
+    setPreset(value)
+    if (value) setCommand(value)
+  }
+
+  const pickFile = (f) => {
+    if (!f) return
+    if (f.size > MAX_UPLOAD_BYTES) {
+      setError(`文件过大：${formatBytes(f.size)}，单个文件上限 ${formatBytes(MAX_UPLOAD_BYTES)}`)
+      return
+    }
+    setError('')
+    setFile(f)
+    setRemoteName(f.name)
+  }
+
+  const close = () => {
+    if (running && abortRef.current) {
+      try { abortRef.current.abort() } catch (e) {}
+    }
+    onClose()
+  }
+
+  const stop = () => {
+    if (abortRef.current) {
+      try { abortRef.current.abort() } catch (e) {}
+    }
+    setRunning(false)
+    setResults(prev => prev.map(r => r.status === 'pending' || r.status === 'running'
+      ? { ...r, status: 'cancelled', error: '任务已被手动中断' }
+      : r))
+  }
+
+  const readFileAsBase64 = (f) => new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = String(reader.result || '')
+      const idx = result.indexOf(',')
+      resolve(idx >= 0 ? result.slice(idx + 1) : result)
+    }
+    reader.onerror = () => reject(new Error('读取本地文件失败'))
+    reader.readAsDataURL(f)
+  })
+
+  // 通用 SSE 流式消费：命令与文件下发共用
+  const runStream = async (url, payload, targets, pendingText) => {
+    setError('')
+    const initial = targets.map(n => ({
+      id: nodeKey(n),
+      node_id: n.id,
+      name: n.label || '未命名主机',
+      ip: n.ip || '',
+      location: n.location || '',
+      status: 'pending',
+      output: pendingText,
+      error: '',
+      duration_ms: 0,
+      bytes: 0
+    }))
+
+    setResults(initial)
+    setSummary({ total: targets.length, success: 0, error: 0 })
+    setRunning(true)
+
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    let success = 0
+    let failure = 0
+
+    const upsert = (item) => {
+      if (item.status === 'success') success++
+      else failure++
+      setResults(prev => {
+        const idx = prev.findIndex(r => String(r.id) === String(item.id))
+        if (idx === -1) return [...prev, item]
+        const next = prev.slice()
+        next[idx] = item
+        return next
+      })
+      setSummary({ total: targets.length, success, error: failure })
+    }
+
+    try {
+      const token = localStorage.getItem('token')
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: token } : {})
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      })
+
+      if (!resp.ok) {
+        let msg = `批量下发失败 (HTTP ${resp.status})`
+        try {
+          const err = await resp.json()
+          if (err && err.message) msg = err.message
+        } catch (e) {}
+        throw new Error(msg)
+      }
+
+      const reader = resp.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let currentEvent = null
+
+      while (true) {
+        const { done: streamDone, value } = await reader.read()
+        if (streamDone) break
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop()
+
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim()
+          } else if (line.startsWith('data:') && currentEvent === 'item') {
+            try {
+              upsert(JSON.parse(line.slice(5).trim()))
+            } catch (e) {
+              console.error('解析 SSE item 失败:', e)
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        setResults(prev => prev.map(r => r.status === 'pending' || r.status === 'running'
+          ? { ...r, status: 'cancelled', error: '任务已被手动中断' }
+          : r))
+      } else {
+        setError(err.message || '批量下发异常')
+      }
+    } finally {
+      setRunning(false)
+      abortRef.current = null
+    }
+  }
+
+  const startCommand = async () => {
+    if (selected.size === 0) { setError('请至少选择一台目标服务器'); return }
+    const cmd = command.trim()
+    if (!cmd) { setError('请输入要执行的 Shell 命令'); return }
+
+    const targets = nodes.filter(n => selected.has(nodeKey(n)))
+    await runStream(
+      '/api/batch/exec/stream',
+      { ids: targets.map(nodeKey), command: cmd, timeout: timeoutSec },
+      targets,
+      '⚡ 正在建立 SSH 连接并下发命令...'
+    )
+  }
+
+  const startUpload = async () => {
+    if (selected.size === 0) { setError('请至少选择一台目标服务器'); return }
+    if (!file) { setError('请先选择要下发的文件'); return }
+    const name = (remoteName || file.name).trim()
+    if (!name) { setError('远端文件名不能为空'); return }
+    if (!remoteDir.trim().startsWith('/')) { setError('远端目录必须是绝对路径，例如 /tmp'); return }
+    if (file.size > MAX_UPLOAD_BYTES) { setError('文件超过 32MB 上限'); return }
+
+    const targets = nodes.filter(n => selected.has(nodeKey(n)))
+    setPreparing(true)
+    try {
+      const base64 = await readFileAsBase64(file)
+      await runStream(
+        '/api/batch/upload/stream',
+        {
+          ids: targets.map(nodeKey),
+          filename: name,
+          remote_dir: remoteDir.trim(),
+          mode: fileMode,
+          content_base64: base64,
+          timeout: uploadTimeout
+        },
+        targets,
+        '📦 正在建立 SFTP 连接并上传文件...'
+      )
+    } catch (e) {
+      setError(e.message || '读取文件失败')
+    } finally {
+      setPreparing(false)
+    }
+  }
+
+  const filteredResults = useMemo(() => {
+    if (!resultSearch) return results
+    const kw = resultSearch.toLowerCase()
+    return results.filter(r =>
+      `${r.name} ${r.ip} ${r.output} ${r.error}`.toLowerCase().includes(kw)
+    )
+  }, [results, resultSearch])
+
+  const exportCsv = () => {
+    const esc = (v) => `"${String(v == null ? '' : v).replace(/"/g, '""')}"`
+    const rows = [['主机名称', 'IP', '地区', '状态', '耗时(ms)', '输出/错误']]
+    results.forEach(r => {
+      rows.push([r.name, r.ip, r.location, STATUS_META[r.status]?.text || r.status, r.duration_ms, [r.output, r.error].filter(Boolean).join('\n')])
+    })
+    const csv = '\ufeff' + rows.map(row => row.map(esc).join(',')).join('\r\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `batch-${tab}-${Date.now()}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  if (!open) return null
+
+  const finished = summary ? summary.success + summary.error : 0
+  const progressPct = summary && summary.total > 0 ? Math.round((finished / summary.total) * 100) : 0
+  const busy = running || preparing
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={(e) => { if (e.target === e.currentTarget) close() }}
+    >
+      <div className="w-full max-w-5xl max-h-[92vh] flex flex-col bg-card border border-border rounded-xl shadow-2xl overflow-hidden">
+        {/* 头部 */}
+        <div className="flex items-center justify-between px-6 py-4 border-b border-border bg-card flex-shrink-0">
+          <div className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-lg bg-primary/10 text-primary flex items-center justify-center border border-primary/20">
+              <Terminal className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-foreground tracking-tight">批量命令与文件下发中心</h2>
+              <p className="text-xs text-muted-foreground">多主机高并发 SSH 执行 / SFTP 文件分发管道</p>
+            </div>
+          </div>
+          <button onClick={close} className="text-muted-foreground hover:text-foreground p-1.5 rounded-md hover:bg-muted transition-colors">
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* 主体 */}
+        <div className="p-5 overflow-y-auto flex-1 space-y-4 bg-background">
+          {/* 1. 目标服务器选择 */}
+          <div className="bg-card p-4 rounded-lg border border-border shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2.5">
+              <div className="flex items-center gap-2">
+                <span className="font-medium text-foreground text-xs">🎯 选择目标服务器</span>
+                <span className="text-xs font-mono px-2 py-0.5 rounded bg-muted text-foreground">已选 {selected.size} 台</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={locationFilter}
+                  onChange={(e) => setLocationFilter(e.target.value)}
+                  className="text-xs border border-border rounded-md px-2 py-1 bg-card text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                >
+                  <option value="all">全部地区</option>
+                  {locations.map(loc => <option key={loc} value={loc}>{loc}</option>)}
+                </select>
+                <button type="button" onClick={() => selectAll(true)} className="text-xs px-2.5 py-1 rounded-md bg-muted text-foreground hover:bg-muted/80 font-medium">全选</button>
+                <button type="button" onClick={() => selectAll(false)} className="text-xs px-2.5 py-1 rounded-md border border-border bg-card hover:bg-muted text-foreground font-medium">全不选</button>
+                <button type="button" onClick={selectOnline} className="text-xs px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-medium">仅选在线</button>
+                <label className="flex items-center gap-1 text-xs text-muted-foreground cursor-pointer select-none">
+                  <input type="checkbox" checked={onlineOnly} onChange={(e) => setOnlineOnly(e.target.checked)} className="accent-primary" />
+                  只看在线
+                </label>
+              </div>
+            </div>
+
+            <div className="relative">
+              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="按名称 / IP / 地区快速过滤..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-background border border-border rounded-md focus:outline-none focus:ring-1 focus:ring-primary"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 max-h-40 overflow-y-auto p-1.5 bg-muted/30 border border-border rounded-md">
+              {filteredNodes.length === 0 && (
+                <div className="col-span-full text-center text-xs text-muted-foreground py-4">没有匹配的服务器</div>
+              )}
+              {filteredNodes.map(n => {
+                const key = nodeKey(n)
+                const checked = selected.has(key)
+                return (
+                  <label
+                    key={key}
+                    className={`flex items-center gap-1.5 px-2 py-1.5 rounded-md border text-xs cursor-pointer transition select-none ${
+                      checked ? 'bg-primary/10 border-primary/40 text-foreground' : 'bg-card border-border text-muted-foreground hover:border-zinc-500'
+                    }`}
+                  >
+                    <input type="checkbox" checked={checked} onChange={() => toggle(key)} className="accent-primary flex-shrink-0" />
+                    <span className="truncate font-medium" title={n.label}>{n.label || '未命名主机'}</span>
+                    <span className="ml-auto font-mono text-[10px] opacity-60 flex-shrink-0">{key}</span>
+                    {n.ssh_ready ? (
+                      <ShieldCheck className="h-3 w-3 text-emerald-500 flex-shrink-0" title="已配置 SSH 凭据" />
+                    ) : (
+                      <ShieldAlert className="h-3 w-3 text-amber-500 flex-shrink-0" title="未配置 SSH 凭据" />
+                    )}
+                  </label>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* 2. 页签：命令 / 文件 */}
+          <div className="flex bg-muted/60 p-1 rounded-lg border border-border text-xs font-medium w-full sm:w-fit">
+            <button
+              onClick={() => switchTab('command')}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-md transition ${tab === 'command' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              命令下发
+            </button>
+            <button
+              onClick={() => switchTab('file')}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-md transition ${tab === 'file' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}
+            >
+              <UploadCloud className="h-3.5 w-3.5" />
+              文件下发
+            </button>
+          </div>
+
+          {/* 3. 操作配置 */}
+          {tab === 'command' ? (
+            <div className="bg-card p-4 rounded-lg border border-border shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block font-medium text-foreground text-xs">⚡ 快捷命令预设模板</label>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-muted-foreground">超时限制:</span>
+                  <select
+                    value={timeoutSec}
+                    onChange={(e) => setTimeoutSec(parseInt(e.target.value, 10))}
+                    className="text-xs border border-border rounded-md px-2 py-1 bg-card text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  >
+                    {CMD_TIMEOUT_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              <select
+                value={preset}
+                onChange={(e) => applyPreset(e.target.value)}
+                className="w-full border border-border rounded-md p-2 text-xs bg-card text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+              >
+                <option value="">-- 请选择预设 Shell 指令模板 --</option>
+                {PRESETS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
+              </select>
+
+              <div className="space-y-1">
+                <label className="block font-medium text-foreground text-xs">Shell 执行命令</label>
+                <textarea
+                  rows={3}
+                  value={command}
+                  onChange={(e) => setCommand(e.target.value)}
+                  placeholder="请输入在目标服务器上执行的 Linux Shell 命令，例如: uname -r"
+                  className="w-full border border-border rounded-md p-2.5 font-mono text-xs bg-card text-foreground focus:outline-none focus:ring-1 focus:ring-primary resize-y"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="bg-card p-4 rounded-lg border border-border shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block font-medium text-foreground text-xs">📦 选择要批量下发的文件</label>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-muted-foreground">传输超时:</span>
+                  <select
+                    value={uploadTimeout}
+                    onChange={(e) => setUploadTimeout(parseInt(e.target.value, 10))}
+                    className="text-xs border border-border rounded-md px-2 py-1 bg-card text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  >
+                    {UPLOAD_TIMEOUT_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              <div
+                onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => { e.preventDefault(); setDragOver(false); pickFile(e.dataTransfer.files && e.dataTransfer.files[0]) }}
+                onClick={() => fileInputRef.current && fileInputRef.current.click()}
+                className={`border-2 border-dashed rounded-lg px-4 py-6 text-center cursor-pointer transition ${
+                  dragOver ? 'border-primary bg-primary/5' : 'border-border hover:border-zinc-500 bg-muted/20'
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="hidden"
+                  onChange={(e) => pickFile(e.target.files && e.target.files[0])}
+                />
+                {file ? (
+                  <div className="flex items-center justify-center gap-3">
+                    <FileText className="h-8 w-8 text-primary" />
+                    <div className="text-left">
+                      <div className="text-sm font-semibold text-foreground flex items-center gap-2">
+                        {file.name}
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); setFile(null); setRemoteName('') }}
+                          className="p-0.5 rounded text-muted-foreground hover:text-red-500"
+                          title="移除文件"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="text-xs text-muted-foreground font-mono">{formatBytes(file.size)} · 点击可重新选择</div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <FileUp className="h-7 w-7 mx-auto text-muted-foreground" />
+                    <div className="text-sm text-foreground">点击选择文件，或将文件拖拽到这里</div>
+                    <div className="text-[11px] text-muted-foreground">单文件上限 32MB，通过 SFTP 并发上传到各节点</div>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1.5">
+                  <span className="text-[11px] text-muted-foreground">远端目录 (绝对路径)</span>
+                  <input
+                    type="text"
+                    value={remoteDir}
+                    onChange={(e) => setRemoteDir(e.target.value)}
+                    placeholder="/tmp"
+                    className="w-full px-3 py-1.5 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <span className="text-[11px] text-muted-foreground">远端文件名</span>
+                  <input
+                    type="text"
+                    value={remoteName}
+                    onChange={(e) => setRemoteName(e.target.value)}
+                    placeholder="默认与本地文件同名"
+                    className="w-full px-3 py-1.5 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <span className="text-[11px] text-muted-foreground">文件权限</span>
+                  <select
+                    value={fileMode}
+                    onChange={(e) => setFileMode(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+                  >
+                    {FILE_MODES.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-muted-foreground">
+                远端目录不存在时会自动递归创建；同名文件将被覆盖；上传完成后会回读远端文件大小做完整性校验。
+              </p>
+            </div>
+          )}
+
+          {error && (
+            <div className="text-xs text-red-500 bg-red-500/10 border border-red-500/20 rounded-md px-3 py-2">{error}</div>
+          )}
+
+          {/* 4. 执行控制 */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <button
+                onClick={tab === 'command' ? startCommand : startUpload}
+                disabled={busy}
+                className={`h-9 px-5 rounded-md font-medium text-xs shadow-sm flex items-center gap-1.5 transition ${
+                  busy ? 'bg-muted text-muted-foreground cursor-not-allowed' : 'bg-primary text-primary-foreground hover:bg-primary/90'
+                }`}
+              >
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : tab === 'command' ? <Play className="h-4 w-4" /> : <UploadCloud className="h-4 w-4" />}
+                <span>{preparing ? '正在读取文件...' : running ? '并发下发中...' : tab === 'command' ? '开始批量下发' : '开始批量上传'}</span>
+              </button>
+              {running && (
+                <button onClick={stop} className="h-9 px-4 rounded-md bg-red-600 hover:bg-red-700 text-white font-medium text-xs shadow-sm flex items-center gap-1.5">
+                  <Square className="h-4 w-4" />
+                  <span>中止下发</span>
+                </button>
+              )}
+            </div>
+
+            {summary && (
+              <div className="flex items-center gap-3 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground font-medium">实时进度</span>
+                  <div className="w-32 bg-muted rounded-full h-2 overflow-hidden border border-border">
+                    <div className="bg-primary h-2 rounded-full transition-all duration-300" style={{ width: `${progressPct}%` }} />
+                  </div>
+                  <span className="font-mono font-bold text-foreground">{progressPct}%</span>
+                </div>
+                <span className="font-medium text-muted-foreground">总计: {summary.total}</span>
+                <span className="font-medium text-emerald-500 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">成功: {summary.success}</span>
+                <span className="font-medium text-red-500 bg-red-500/10 px-2 py-0.5 rounded border border-red-500/20">失败: {summary.error}</span>
+              </div>
+            )}
+          </div>
+
+          {/* 5. 执行结果 */}
+          {results.length > 0 && (
+            <div className="space-y-3 pt-3 border-t border-border">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="relative flex-1 max-w-md">
+                  <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={resultSearch}
+                    onChange={(e) => setResultSearch(e.target.value)}
+                    placeholder="快速搜索结果 (按 IP、名称、输出内容)..."
+                    className="w-full pl-8 pr-3 py-1.5 text-xs bg-card border border-border rounded-md focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                <button onClick={exportCsv} className="h-8 px-3 rounded-md bg-muted text-foreground hover:bg-muted/80 text-xs font-medium flex items-center gap-1">
+                  <Download className="h-3.5 w-3.5" />
+                  导出 CSV
+                </button>
+              </div>
+
+              <div className="border border-border rounded-lg overflow-hidden max-h-96 overflow-y-auto bg-card">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-muted text-muted-foreground sticky top-0 font-medium">
+                    <tr>
+                      <th className="p-2.5 w-1/6 border-b border-border">服务器名称</th>
+                      <th className="p-2.5 w-1/6 border-b border-border">IP 地址</th>
+                      <th className="p-2.5 w-1/12 border-b border-border">地区</th>
+                      <th className="p-2.5 w-1/12 border-b border-border">状态</th>
+                      <th className="p-2.5 w-1/2 border-b border-border">命令输出 / 错误返回</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border bg-card">
+                    {filteredResults.map(r => {
+                      const meta = STATUS_META[r.status] || STATUS_META.pending
+                      const Icon = meta.icon
+                      return (
+                        <tr key={r.id} className="align-top">
+                          <td className="p-2.5 font-medium text-foreground">{r.name}</td>
+                          <td className="p-2.5 font-mono text-muted-foreground">{r.ip || '-'}</td>
+                          <td className="p-2.5 text-muted-foreground">{r.location || '-'}</td>
+                          <td className="p-2.5">
+                            <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${meta.cls}`}>
+                              <Icon className={`h-3 w-3 ${r.status === 'running' ? 'animate-spin' : ''}`} />
+                              {meta.text}
+                            </span>
+                            {r.duration_ms > 0 && (
+                              <div className="text-[10px] text-muted-foreground mt-1 font-mono">{r.duration_ms}ms</div>
+                            )}
+                          </td>
+                          <td className="p-2.5">
+                            <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-foreground/90 max-h-40 overflow-y-auto bg-muted/40 rounded p-2">
+                              {r.output || (r.error ? '' : '无输出')}
+                              {r.error ? `${r.output ? '\n' : ''}[错误] ${r.error}` : ''}
+                            </pre>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                    {filteredResults.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="p-6 text-center text-muted-foreground">
+                          <ServerIcon className="h-6 w-6 mx-auto mb-2 opacity-40" />
+                          没有匹配的结果
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

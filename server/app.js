@@ -87,7 +87,11 @@ if (!isDaemon && command === 'ssl') {
 
   // middlewares
   app.use(bodyparser({
-    enableTypes:['json', 'form', 'text']
+    enableTypes:['json', 'form', 'text'],
+    // 文件批量下发通过 base64 JSON 传输（≤32MB 原始文件），需同步放宽解析上限
+    jsonLimit: '64mb',
+    formLimit: '64mb',
+    textLimit: '64mb'
   }))
 
   app.use(json())

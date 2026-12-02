@@ -3,6 +3,7 @@ const router = require('koa-router')()
 const account = require('../controllers/account')
 const node = require('../controllers/node')
 const discover = require('../controllers/discover')
+const batch = require('../controllers/batch')
 const clientService = require('../controllers/client')
 const home = require('./home')
 const client = require('./client')
@@ -38,6 +39,12 @@ router.post('/api/discover/regenerate', authorize.check, discover.regenerate)
 
 // 3.2 嗅探推送通道公开别名 (免 JWT，凭嗅探密钥鉴权，语义对齐 /api/server/push/<key>)
 router.post('/api/server/push/:key', clientService.push)
+
+// 3.3 SSH 批量命令 / 文件下发中心 (管理员专属：并发执行 / SFTP 上传 / SSE 流式实时回传)
+router.post('/api/batch/exec', authorize.check, batch.exec)
+router.post('/api/batch/exec/stream', authorize.check, batch.execStream)
+router.post('/api/batch/upload', authorize.check, batch.upload)
+router.post('/api/batch/upload/stream', authorize.check, batch.uploadStream)
 
 // 4. 探针客户端路由
 router.use('/client', client.routes(), client.allowedMethods())

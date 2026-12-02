@@ -154,6 +154,16 @@ async function init() {
   try { db.run(`ALTER TABLE nodes ADD COLUMN sync_token INTEGER DEFAULT 0;`) } catch(e) {}
   try { db.run(`ALTER TABLE nodes ADD COLUMN hostname TEXT DEFAULT '';`) } catch(e) {}
 
+  // SSH 批量命令下发凭据平滑升级列 (仅管理员接口可读写，列表接口绝不返回密码/私钥)：
+  // ssh_port     INTEGER 默认 22
+  // ssh_user     TEXT    默认 root
+  // ssh_password TEXT    登录密码 (与私钥二选一)
+  // ssh_key      TEXT    OpenSSH/PEM 私钥内容
+  try { db.run(`ALTER TABLE nodes ADD COLUMN ssh_port INTEGER DEFAULT 22;`) } catch(e) {}
+  try { db.run(`ALTER TABLE nodes ADD COLUMN ssh_user TEXT DEFAULT 'root';`) } catch(e) {}
+  try { db.run(`ALTER TABLE nodes ADD COLUMN ssh_password TEXT DEFAULT '';`) } catch(e) {}
+  try { db.run(`ALTER TABLE nodes ADD COLUMN ssh_key TEXT DEFAULT '';`) } catch(e) {}
+
   // 创建 index_id 索引
   try {
     db.run(`CREATE INDEX IF NOT EXISTS idx_nodes_index_id ON nodes(index_id);`)

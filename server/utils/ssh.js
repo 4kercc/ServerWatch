@@ -1,0 +1,266 @@
+const { Client } = require('ssh2')
+const path = require('path')
+
+// 单机输出上限，防止恶意/异常命令把内存打爆
+const MAX_OUTPUT_CHARS = 256 * 1024
+
+/**
+ * 在单台目标机上执行 Shell 命令
+ * @param {Object} node     节点元信息 (ip / ssh_port / ssh_user / ssh_password / ssh_key)
+ * @param {String} command  要执行的 Shell 命令
+ * @param {Number} timeoutSec 命令执行超时秒数，0 表示不限制
+ * @returns {{ promise: Promise<Object>, cancel: Function }}
+ */
+function execOnNode(node, command, timeoutSec = 10) {
+  let client = null
+  let stream = null
+  let timer = null
+  let finished = false
+  let cancelFn = () => {}
+
+  const promise = new Promise((resolve) => {
+    const startedAt = Date.now()
+    let output = ''
+    let truncated = false
+
+    const finish = (status, error) => {
+      if (finished) return
+      finished = true
+      if (timer) { clearTimeout(timer); timer = null }
+      try { if (stream) stream.close() } catch (e) {}
+      try { if (client) client.end() } catch (e) {}
+      resolve({
+        status,
+        output: output.trim(),
+        error: error || '',
+        duration_ms: Date.now() - startedAt
+      })
+    }
+
+    cancelFn = (reason) => finish('cancelled', reason || '任务已被手动中断')
+
+    const append = (chunk) => {
+      if (truncated) return
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+      if (output.length + text.length > MAX_OUTPUT_CHARS) {
+        output += text.slice(0, Math.max(0, MAX_OUTPUT_CHARS - output.length))
+        output += '\n...[输出超过 256KB 已截断]'
+        truncated = true
+      } else {
+        output += text
+      }
+    }
+
+    const host = (node.ip || '').trim()
+    if (!host) return finish('error', '节点尚未获取 IP，无法 SSH 连接')
+    if (!node.ssh_password && !node.ssh_key) {
+      return finish('error', '未配置 SSH 凭据，请先在该节点的编辑页填写密码或私钥')
+    }
+
+    const conn = {
+      host,
+      port: node.ssh_port || 22,
+      username: node.ssh_user || 'root',
+      readyTimeout: 12000,
+      keepaliveInterval: 5000,
+      keepaliveCountMax: 2
+    }
+    if (node.ssh_password) {
+      conn.password = node.ssh_password
+    } else {
+      conn.privateKey = node.ssh_key
+    }
+
+    client = new Client()
+
+    client.on('ready', () => {
+      if (finished) return
+      client.exec(command, (err, s) => {
+        if (finished) return
+        if (err) return finish('error', '命令执行失败: ' + err.message)
+        stream = s
+
+        if (timeoutSec > 0) {
+          timer = setTimeout(() => {
+            finish('timeout', `命令执行超时 (${timeoutSec}s)`)
+          }, timeoutSec * 1000)
+        }
+
+        s.on('data', append)
+        if (s.stderr) s.stderr.on('data', append)
+        s.on('error', (e) => finish('error', '命令流异常: ' + e.message))
+        s.on('close', (code, signal) => {
+          if (finished) return
+          if (code === 0 || code === null || code === undefined) {
+            finish('success', '')
+          } else {
+            finish('error', `命令退出码 ${code}${signal ? ' (' + signal + ')' : ''}`)
+          }
+        })
+      })
+    })
+
+    client.on('error', (err) => {
+      finish('error', 'SSH 连接失败: ' + err.message)
+    })
+
+    client.on('close', () => {
+      // 连接被对端关闭且命令尚未正常结束时，给出明确提示
+      if (!finished) finish('error', 'SSH 连接已断开')
+    })
+
+    try {
+      client.connect(conn)
+    } catch (e) {
+      finish('error', 'SSH 连接异常: ' + e.message)
+    }
+  })
+
+  return {
+    promise,
+    cancel: (reason) => cancelFn(reason)
+  }
+}
+
+// 递归创建远端目录 (已存在则跳过)
+function ensureRemoteDir(sftp, dir, cb) {
+  const parts = String(dir || '/').split('/').filter(Boolean)
+  let current = ''
+  const step = (i) => {
+    if (i >= parts.length) return cb(null)
+    current += '/' + parts[i]
+    sftp.stat(current, (err) => {
+      if (!err) return step(i + 1)
+      sftp.mkdir(current, { mode: 0o755 }, (mkdirErr) => {
+        // 并发创建时可能已被其他进程建好，忽略已存在错误
+        if (mkdirErr && !/exist/i.test(mkdirErr.message)) return cb(mkdirErr)
+        step(i + 1)
+      })
+    })
+  }
+  step(0)
+}
+
+/**
+ * 通过 SFTP 向单台目标机上传文件
+ * @param {Object} node     节点元信息 (ip / ssh_port / ssh_user / ssh_password / ssh_key)
+ * @param {Object} options  { filename, data(Buffer), remoteDir, mode }
+ * @param {Number} timeoutSec 传输超时秒数，0 表示不限制
+ * @returns {{ promise: Promise<Object>, cancel: Function }}
+ */
+function uploadToNode(node, options, timeoutSec = 30) {
+  let client = null
+  let timer = null
+  let finished = false
+  let cancelFn = () => {}
+
+  const filename = String((options && options.filename) || '')
+  const data = (options && options.data) || Buffer.alloc(0)
+  const remoteDir = path.posix.normalize(String((options && options.remoteDir) || '/tmp'))
+  const mode = Number.isInteger(options && options.mode) ? options.mode : 0o644
+
+  const promise = new Promise((resolve) => {
+    const startedAt = Date.now()
+
+    const finish = (status, output, error) => {
+      if (finished) return
+      finished = true
+      if (timer) { clearTimeout(timer); timer = null }
+      try { if (client) client.end() } catch (e) {}
+      resolve({
+        status,
+        output: output || '',
+        error: error || '',
+        duration_ms: Date.now() - startedAt,
+        bytes: data.length
+      })
+    }
+
+    cancelFn = (reason) => finish('cancelled', '', reason || '任务已被手动中断')
+
+    const host = (node.ip || '').trim()
+    if (!host) return finish('error', '', '节点尚未获取 IP，无法 SSH 连接')
+    if (!node.ssh_password && !node.ssh_key) {
+      return finish('error', '', '未配置 SSH 凭据，请先在该节点的编辑页填写密码或私钥')
+    }
+    if (!filename) return finish('error', '', '缺少目标文件名')
+    if (!data.length) return finish('error', '', '文件内容为空')
+
+    const conn = {
+      host,
+      port: node.ssh_port || 22,
+      username: node.ssh_user || 'root',
+      readyTimeout: 12000,
+      keepaliveInterval: 5000,
+      keepaliveCountMax: 2
+    }
+    if (node.ssh_password) {
+      conn.password = node.ssh_password
+    } else {
+      conn.privateKey = node.ssh_key
+    }
+
+    client = new Client()
+
+    client.on('ready', () => {
+      if (finished) return
+      client.sftp((err, sftp) => {
+        if (finished) return
+        if (err) return finish('error', '', 'SFTP 初始化失败: ' + err.message)
+
+        if (timeoutSec > 0) {
+          timer = setTimeout(() => finish('timeout', '', `文件传输超时 (${timeoutSec}s)`), timeoutSec * 1000)
+        }
+
+        ensureRemoteDir(sftp, remoteDir, (dirErr) => {
+          if (finished) return
+          if (dirErr) return finish('error', '', '创建远端目录失败: ' + dirErr.message)
+
+          const remotePath = path.posix.join(remoteDir, filename)
+          let writeStream
+          try {
+            writeStream = sftp.createWriteStream(remotePath, { mode })
+          } catch (e) {
+            return finish('error', '', '创建远端文件失败: ' + e.message)
+          }
+
+          writeStream.on('error', (e) => finish('error', '', '写入远端文件失败: ' + e.message))
+          writeStream.on('close', () => {
+            if (finished) return
+            // 回读远端文件大小，确保传输完整
+            sftp.stat(remotePath, (statErr, stats) => {
+              if (finished) return
+              if (statErr) return finish('success', `已上传 → ${remotePath}`)
+              if (stats.size !== data.length) {
+                return finish('error', '', `文件大小校验失败: 本地 ${data.length} 字节 / 远端 ${stats.size} 字节`)
+              }
+              finish('success', `已上传 ${data.length} 字节 → ${remotePath} (${mode.toString(8).padStart(4, '0')})`)
+            })
+          })
+          writeStream.end(data)
+        })
+      })
+    })
+
+    client.on('error', (err) => {
+      finish('error', '', 'SSH 连接失败: ' + err.message)
+    })
+
+    client.on('close', () => {
+      if (!finished) finish('error', '', 'SSH 连接已断开')
+    })
+
+    try {
+      client.connect(conn)
+    } catch (e) {
+      finish('error', '', 'SSH 连接异常: ' + e.message)
+    }
+  })
+
+  return {
+    promise,
+    cancel: (reason) => cancelFn(reason)
+  }
+}
+
+module.exports = { execOnNode, uploadToNode }

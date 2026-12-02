@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import http from '../lib/http'
 import { formatByte, formatTime } from '../lib/utils'
 import { CountryFlag } from '../components/CountryFlag'
+import BatchCommandModal from '../components/BatchCommandModal'
 import { 
   Server, 
   Activity, 
@@ -33,6 +34,7 @@ export default function ServerList({ onStatsUpdate }) {
   const [viewMode, setViewMode] = useState('grid') // grid | table
   const [isEditing, setIsEditing] = useState(false) // 列表模式下的快捷编辑模式开关
   const [isGuest, setIsGuest] = useState(false)
+  const [batchOpen, setBatchOpen] = useState(false) // SSH 批量命令执行中心
 
   const token = localStorage.getItem('token')
   const isLoggedIn = Boolean(token)
@@ -218,6 +220,14 @@ export default function ServerList({ onStatsUpdate }) {
           {/* 管理员专属：新建节点与编辑模式按钮 */}
           {isLoggedIn && (
             <div className="flex items-center gap-2">
+              <button
+                onClick={() => setBatchOpen(true)}
+                className="flex items-center gap-1.5 bg-card border border-border text-foreground text-xs font-semibold px-3.5 py-2 rounded-lg hover:bg-muted transition shadow-sm"
+                title="批量 SSH 命令下发与文件分发"
+              >
+                <Terminal className="h-4 w-4" />
+                <span>批量命令</span>
+              </button>
               <Link
                 to="/server/create"
                 className="flex items-center gap-1.5 bg-primary text-primary-foreground text-xs font-semibold px-3.5 py-2 rounded-lg hover:bg-primary/90 transition shadow-sm"
@@ -527,6 +537,13 @@ export default function ServerList({ onStatsUpdate }) {
           </div>
         </div>
       )}
+
+      {/* SSH 批量命令执行中心 (管理员专属) */}
+      <BatchCommandModal
+        open={batchOpen}
+        onClose={() => setBatchOpen(false)}
+        nodes={nodes}
+      />
 
     </div>
   )

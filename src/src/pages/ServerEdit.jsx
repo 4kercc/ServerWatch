@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import http from '../lib/http'
-import { Server, ArrowLeft, Save, Database, Clock, RefreshCw, AlertCircle, CheckCircle2 } from 'lucide-react'
+import { Server, ArrowLeft, Save, Database, Clock, RefreshCw, AlertCircle, CheckCircle2, Lock, KeyRound } from 'lucide-react'
 
 export default function ServerEdit() {
   const { id } = useParams()
@@ -12,8 +12,14 @@ export default function ServerEdit() {
     recordable: '1',
     record_interval: 60,
     record_limit: 200,
-    remark: ''
+    remark: '',
+    ssh_port: 22,
+    ssh_user: 'root',
+    ssh_password: '',
+    ssh_key: '',
+    clear_ssh_auth: false
   })
+  const [sshMeta, setSshMeta] = useState({ hasPassword: false, hasKey: false })
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -31,7 +37,16 @@ export default function ServerEdit() {
             recordable: d.recordable ? '1' : '0',
             record_interval: d.record_interval || 60,
             record_limit: d.record_limit || 200,
-            remark: d.remark || ''
+            remark: d.remark || '',
+            ssh_port: d.ssh_port || 22,
+            ssh_user: d.ssh_user || 'root',
+            ssh_password: '',
+            ssh_key: '',
+            clear_ssh_auth: false
+          })
+          setSshMeta({
+            hasPassword: Boolean(d.has_ssh_password),
+            hasKey: Boolean(d.has_ssh_key)
           })
         }
       } catch (err) {
@@ -61,8 +76,14 @@ export default function ServerEdit() {
         recordable: form.recordable === '1' ? 1 : 0,
         record_interval: parseInt(form.record_interval) || 60,
         record_limit: parseInt(form.record_limit) || 200,
-        remark: form.remark
+        remark: form.remark,
+        ssh_port: parseInt(form.ssh_port) || 22,
+        ssh_user: form.ssh_user.trim() || 'root',
+        clear_ssh_auth: form.clear_ssh_auth
       }
+      // 留空表示保持原凭据不变；只有显式输入才覆盖
+      if (form.ssh_password) payload.ssh_password = form.ssh_password
+      if (form.ssh_key.trim()) payload.ssh_key = form.ssh_key
 
       const res = await http.post(`/api/node/${id}`, payload)
       if (res && res.status === 0) {
@@ -138,6 +159,82 @@ export default function ServerEdit() {
             onChange={(e) => setForm({ ...form, label: e.target.value })}
             className="w-full px-3.5 py-2 text-sm bg-background border border-border rounded-lg placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-primary transition"
           />
+        </div>
+
+        {/* SSH 远程管理凭据 (批量命令下发使用) */}
+        <div className="space-y-3 pt-2 border-t border-border/50">
+          <label className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+            <Lock className="h-3.5 w-3.5 text-muted-foreground" />
+            SSH 远程管理凭据 (用于批量命令下发)
+          </label>
+
+          {(sshMeta.hasPassword || sshMeta.hasKey) && !form.clear_ssh_auth && (
+            <div className="flex items-center gap-2 text-[11px] text-emerald-500">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              已保存{sshMeta.hasPassword ? '登录密码' : ''}{sshMeta.hasPassword && sshMeta.hasKey ? ' + ' : ''}{sshMeta.hasKey ? 'SSH 私钥' : ''}，留空即保持不变
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1.5">
+              <span className="text-[11px] text-muted-foreground">端口</span>
+              <input
+                type="number"
+                min="1"
+                max="65535"
+                value={form.ssh_port}
+                onChange={(e) => setForm({ ...form, ssh_port: e.target.value })}
+                className="w-full px-3 py-1.5 text-sm bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+              />
+            </div>
+            <div className="space-y-1.5 sm:col-span-2">
+              <span className="text-[11px] text-muted-foreground">登录用户名</span>
+              <input
+                type="text"
+                placeholder="root"
+                value={form.ssh_user}
+                onChange={(e) => setForm({ ...form, ssh_user: e.target.value })}
+                className="w-full px-3 py-1.5 text-sm bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+              <KeyRound className="h-3 w-3" /> 登录密码 (与下方私钥二选一)
+            </span>
+            <input
+              type="password"
+              autoComplete="new-password"
+              placeholder={sshMeta.hasPassword ? '已保存，留空则不修改' : '留空表示不配置'}
+              value={form.ssh_password}
+              onChange={(e) => setForm({ ...form, ssh_password: e.target.value })}
+              className="w-full px-3 py-1.5 text-sm bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="text-[11px] text-muted-foreground">SSH 私钥 (OpenSSH / PEM 内容)</span>
+            <textarea
+              rows={3}
+              placeholder={sshMeta.hasKey ? '已保存，留空则不修改' : '-----BEGIN OPENSSH PRIVATE KEY-----'}
+              value={form.ssh_key}
+              onChange={(e) => setForm({ ...form, ssh_key: e.target.value })}
+              className="w-full px-3 py-2 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary resize-y"
+            />
+          </div>
+
+          {(sshMeta.hasPassword || sshMeta.hasKey) && (
+            <label className="flex items-center gap-2 text-[11px] text-red-400 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={form.clear_ssh_auth}
+                onChange={(e) => setForm({ ...form, clear_ssh_auth: e.target.checked })}
+                className="accent-red-500"
+              />
+              清空已保存的 SSH 密码与私钥
+            </label>
+          )}
         </div>
 
         {/* 探针采集频率 */}
