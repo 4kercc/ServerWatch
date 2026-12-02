@@ -1,5 +1,8 @@
+const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 const nodeService = require('../models/node')
+const taskService = require('../models/task')
 const { execOnNode, uploadToNode } = require('../utils/ssh')
 
 // 单次批量任务上限，防止误操作把全部节点一次性打爆
@@ -7,6 +10,10 @@ const MAX_TARGETS = 500
 const MAX_COMMAND_LENGTH = 8000
 const MAX_CONCURRENCY = 8
 const MAX_UPLOAD_BYTES = 32 * 1024 * 1024 // 单个文件最大 32MB
+const TASK_POLL_INTERVAL = 1000
+const TASK_FILE_DIR = path.resolve(process.cwd(), 'task_files')
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function parseTimeout(value, fallback) {
   let timeout = parseInt(value, 10)
@@ -15,12 +22,17 @@ function parseTimeout(value, fallback) {
   return timeout
 }
 
+function parseMode(value) {
+  return ['auto', 'ssh', 'agent'].includes(value) ? value : 'auto'
+}
+
 function normalizeRequest(body) {
   body = body || {}
   return {
     ids: Array.isArray(body.ids) ? body.ids : [],
     command: String(body.command || '').trim(),
-    timeout: parseTimeout(body.timeout, 10)
+    timeout: parseTimeout(body.timeout, 10),
+    transport: parseMode(body.transport)
   }
 }
 
@@ -31,8 +43,8 @@ function normalizeUploadRequest(body) {
   // 只保留文件名，杜绝通过文件名进行路径穿越
   const filename = String(body.filename || '').replace(/\\/g, '/').split('/').pop().trim()
   const remoteDir = path.posix.normalize(rawDir.startsWith('/') ? rawDir : '/' + rawDir)
-  let mode = parseInt(String(body.mode || '644'), 8)
-  if (!Number.isFinite(mode) || mode < 0 || mode > 0o777) mode = 0o644
+  let fileMode = parseInt(String(body.mode || '644'), 8)
+  if (!Number.isFinite(fileMode) || fileMode < 0 || fileMode > 0o777) fileMode = 0o644
 
   let data = Buffer.alloc(0)
   if (body.content_base64) {
@@ -47,9 +59,13 @@ function normalizeUploadRequest(body) {
     ids,
     filename,
     remoteDir,
-    mode,
+    fileMode,
     data,
+    // 上传成功后的后续部署命令 (可选)：上传失败时自动跳过
+    command: String(body.command || '').trim(),
+    commandTimeout: parseTimeout(body.command_timeout, 10),
     timeout: parseTimeout(body.timeout, 30),
+    transport: parseMode(body.transport),
     hasTraversal: rawDir.split('/').includes('..')
   }
 }
@@ -68,18 +84,106 @@ async function resolveNodes(ids) {
   return list
 }
 
-function toResult(node, r) {
+// 节点通道能力：SSH 凭据 / 新版探针任务通道 (agent_version >= 2)
+function detectCapability(node) {
+  const hasSsh = Boolean(node.ssh_password || node.ssh_key)
+  const ver = parseInt((node.snapshot || {}).agent_version, 10) || 0
+  const hasAgent = Boolean(node.installed) && ver >= 2
+  return { hasSsh, hasAgent, legacyAgent: Boolean(node.installed) && ver < 2 }
+}
+
+function resolveTransport(node, mode) {
+  const cap = detectCapability(node)
+  if (mode === 'ssh') {
+    if (cap.hasSsh) return { transport: 'ssh' }
+    return { transport: 'none', error: '未配置 SSH 凭据（当前为「仅 SSH」模式）' }
+  }
+  if (mode === 'agent') {
+    if (cap.hasAgent) return { transport: 'agent' }
+    if (cap.legacyAgent) return { transport: 'none', error: '探针版本过低（不支持任务通道），请重新执行一键安装命令升级探针' }
+    return { transport: 'none', error: '节点未安装探针（当前为「仅探针」模式）' }
+  }
+  // auto：优先 SSH，其次新版探针
+  if (cap.hasSsh) return { transport: 'ssh' }
+  if (cap.hasAgent) return { transport: 'agent' }
+  if (cap.legacyAgent) return { transport: 'none', error: '探针版本过低（不支持任务通道），请重新执行一键安装命令升级探针；也可配置 SSH 凭据' }
+  return { transport: 'none', error: '未配置 SSH 凭据且节点未安装探针' }
+}
+
+function toResult(node, r, transport) {
   return {
     id: node.index_id || node.id,
     node_id: node.id,
     name: node.label || '未命名主机',
     ip: node.ip || '',
     location: node.location || '',
+    transport: transport || '',
     status: r.status,
     output: r.output || '',
     error: r.error || '',
     duration_ms: r.duration_ms || 0,
     bytes: r.bytes || 0
+  }
+}
+
+function resolvedHandle(result) {
+  return {
+    promise: Promise.resolve(result),
+    cancel: () => {}
+  }
+}
+
+function failedResult(error) {
+  return { status: 'error', output: '', error, duration_ms: 0 }
+}
+
+// 创建探针任务并等待其执行完成 (轮询内存数据库，SSE 侧逐台实时回传)
+function createAgentTaskHandle(node, taskSpec, timeoutSec, batchId, waitCapSec) {
+  let cancelled = false
+  let taskId = 0
+
+  const promise = (async () => {
+    taskId = await taskService.createTask({
+      batchId,
+      nodeId: node.id,
+      type: taskSpec.type,
+      payload: taskSpec.payload
+    })
+    if (!taskId) return failedResult('任务入队失败')
+
+    const waitMs = (waitCapSec > 0 ? waitCapSec : 3600) * 1000 + 120 * 1000
+    const deadline = Date.now() + waitMs
+
+    while (!cancelled && Date.now() < deadline) {
+      await sleep(TASK_POLL_INTERVAL)
+      const task = await taskService.getTask(taskId)
+      if (!task) break
+      if (['success', 'error', 'timeout', 'cancelled'].includes(task.status)) {
+        return {
+          status: task.status,
+          output: task.output,
+          error: task.error,
+          duration_ms: Math.max(0, (task.finished_at || Date.now()) - (task.started_at || task.created_at))
+        }
+      }
+    }
+
+    if (cancelled) {
+      await taskService.completeTask(taskId, 'cancelled', '', '任务已被手动中断')
+      return { status: 'cancelled', output: '', error: '任务已被手动中断', duration_ms: 0 }
+    }
+
+    const msg = '等待探针执行超时（探针可能离线或任务积压）'
+    await taskService.completeTask(taskId, 'timeout', '', msg)
+    return { status: 'timeout', output: '', error: msg, duration_ms: 0 }
+  })()
+
+  return {
+    promise,
+    cancel: (reason) => {
+      cancelled = true
+      if (taskId) taskService.completeTask(taskId, 'cancelled', '', reason || '任务已被手动中断')
+    }
   }
 }
 
@@ -135,6 +239,11 @@ function validateUpload(ctx, req) {
   if (req.data.length > MAX_UPLOAD_BYTES) {
     ctx.status = 400
     ctx.body = { status: 400, message: `单个文件不能超过 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB` }
+    return false
+  }
+  if (req.command.length > MAX_COMMAND_LENGTH) {
+    ctx.status = 400
+    ctx.body = { status: 400, message: `后续部署命令长度不能超过 ${MAX_COMMAND_LENGTH} 字符` }
     return false
   }
   return true
@@ -194,7 +303,7 @@ function openSse(ctx) {
     if (closed) return
     closed = true
     clearInterval(heartbeat)
-    // 客户端主动断开 (关闭弹窗/取消)：中断所有在途 SSH 会话
+    // 客户端主动断开 (关闭弹窗/取消)：中断所有在途 SSH 会话与探针任务
     for (const h of handles) {
       try { h.cancel('任务已被手动中断') } catch (e) {}
     }
@@ -203,7 +312,7 @@ function openSse(ctx) {
   return { send, close, handles, isClosed: () => closed }
 }
 
-async function streamOperation(ctx, nodes, meta, execute) {
+async function streamOperation(ctx, nodes, meta, executeFactory) {
   const sse = openSse(ctx)
   const total = nodes.length
   let done = 0
@@ -214,7 +323,15 @@ async function streamOperation(ctx, nodes, meta, execute) {
 
   await runPool(nodes, async (node) => {
     if (sse.isClosed()) return
-    const handle = execute(node)
+    let transport = 'none'
+    let handle
+    try {
+      const picked = await executeFactory(node)
+      transport = picked.transport || 'none'
+      handle = picked.handle
+    } catch (e) {
+      handle = resolvedHandle(failedResult('任务创建异常: ' + e.message))
+    }
     sse.handles.add(handle)
     const r = await handle.promise
     sse.handles.delete(handle)
@@ -223,7 +340,7 @@ async function streamOperation(ctx, nodes, meta, execute) {
     done++
     if (r.status === 'success') success++
     else error++
-    sse.send('item', toResult(node, r))
+    sse.send('item', toResult(node, r, transport))
 
     if (done === total) {
       sse.send('done', { total, success, error })
@@ -238,10 +355,151 @@ async function streamOperation(ctx, nodes, meta, execute) {
   }
 }
 
+async function runBatch(nodes, executeFactory) {
+  const results = new Array(nodes.length)
+  let success = 0
+  let error = 0
+
+  await runPool(nodes, async (node, idx) => {
+    let transport = 'none'
+    let handle
+    try {
+      const picked = await executeFactory(node)
+      transport = picked.transport || 'none'
+      handle = picked.handle
+    } catch (e) {
+      handle = resolvedHandle(failedResult('任务创建异常: ' + e.message))
+    }
+    const r = await handle.promise
+    results[idx] = toResult(node, r, transport)
+    if (r.status === 'success') success++
+    else error++
+  })
+
+  return { results, success, error }
+}
+
+// 文件下发时按需落盘一次，供所有探针节点凭 token 下载
+function prepareSharedFile(req, batchId) {
+  fs.mkdirSync(TASK_FILE_DIR, { recursive: true })
+  const fileToken = crypto.randomBytes(16).toString('hex')
+  const filePath = path.join(TASK_FILE_DIR, fileToken + '.bin')
+  fs.writeFileSync(filePath, req.data)
+  taskService.createFile({
+    token: fileToken,
+    filename: req.filename,
+    filePath,
+    size: req.data.length,
+    batchId
+  })
+  return { token: fileToken, size: req.data.length }
+}
+
+function makeExecFactory(command, timeoutSec, transport, batchId) {
+  return async (node) => {
+    const picked = resolveTransport(node, transport)
+    if (picked.transport === 'none') {
+      return { transport: 'none', handle: resolvedHandle(failedResult(picked.error)) }
+    }
+    if (picked.transport === 'agent') {
+      return {
+        transport: 'agent',
+        handle: createAgentTaskHandle(node, {
+          type: 'exec',
+          payload: { command, timeout: timeoutSec }
+        }, timeoutSec, batchId, timeoutSec)
+      }
+    }
+    return {
+      transport: 'ssh',
+      handle: execOnNode(node, command, timeoutSec)
+    }
+  }
+}
+
+// SSH 文件上传 + 上传成功后执行部署命令 (上传失败自动跳过命令)
+function sshUploadExecHandle(node, req) {
+  let cancelled = false
+  let current = null
+
+  const promise = (async () => {
+    const up = uploadToNode(node, {
+      filename: req.filename,
+      data: req.data,
+      remoteDir: req.remoteDir,
+      mode: req.fileMode
+    }, req.timeout)
+    current = up
+    const ur = await up.promise
+    if (cancelled) return { ...ur, status: 'cancelled', error: '任务已被手动中断' }
+
+    // 上传失败或未配置后续命令：直接返回上传结果，不执行任何后续操作
+    if (ur.status !== 'success' || !req.command) return ur
+
+    const ex = execOnNode(node, req.command, req.commandTimeout)
+    current = ex
+    const er = await ex.promise
+    if (cancelled) return { ...er, status: 'cancelled', error: '任务已被手动中断' }
+
+    return {
+      status: er.status,
+      output: [ur.output, er.output].filter(Boolean).join('\n'),
+      error: er.error,
+      duration_ms: (ur.duration_ms || 0) + (er.duration_ms || 0),
+      bytes: ur.bytes || 0
+    }
+  })()
+
+  return {
+    promise,
+    cancel: (reason) => {
+      cancelled = true
+      try { if (current) current.cancel(reason) } catch (e) {}
+    }
+  }
+}
+
+function makeUploadFactory(req, transport, batchId) {
+  let sharedFile = null
+  const ensureSharedFile = () => {
+    if (!sharedFile) sharedFile = prepareSharedFile(req, batchId)
+    return sharedFile
+  }
+
+  return async (node) => {
+    const picked = resolveTransport(node, transport)
+    if (picked.transport === 'none') {
+      return { transport: 'none', handle: resolvedHandle(failedResult(picked.error)) }
+    }
+    if (picked.transport === 'agent') {
+      const file = ensureSharedFile()
+      return {
+        transport: 'agent',
+        handle: createAgentTaskHandle(node, {
+          type: 'upload',
+          payload: {
+            filename: req.filename,
+            remoteDir: req.remoteDir,
+            mode: req.fileMode,
+            size: req.data.length,
+            fileToken: file.token,
+            command: req.command,
+            commandTimeout: req.commandTimeout
+          }
+        }, req.timeout, batchId, 600)
+      }
+    }
+    return {
+      transport: 'ssh',
+      handle: sshUploadExecHandle(node, req)
+    }
+  }
+}
+
 module.exports = {
   // 同步批量下发：等待所有目标机返回后一次性给出汇总结果 (适合 curl / 脚本调用)
   async exec(ctx) {
-    const { ids, command, timeout } = normalizeRequest(ctx.request.body)
+    const { ids, command, timeout, transport } = normalizeRequest(ctx.request.body)
     if (!validateTargets(ctx, ids) || !validateCommand(ctx, command)) return
 
     const nodes = await resolveNodes(ids)
@@ -251,16 +509,8 @@ module.exports = {
       return
     }
 
-    const results = new Array(nodes.length)
-    let success = 0
-    let error = 0
-
-    await runPool(nodes, async (node, idx) => {
-      const r = await execOnNode(node, command, timeout).promise
-      results[idx] = toResult(node, r)
-      if (r.status === 'success') success++
-      else error++
-    })
+    const batchId = 'b_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
+    const { results, success, error } = await runBatch(nodes, makeExecFactory(command, timeout, transport, batchId))
 
     ctx.body = {
       status: 0,
@@ -271,7 +521,7 @@ module.exports = {
 
   // 流式批量下发 (SSE)：每台机器完成即推送一条 item 事件，前端实时渲染
   async execStream(ctx) {
-    const { ids, command, timeout } = normalizeRequest(ctx.request.body)
+    const { ids, command, timeout, transport } = normalizeRequest(ctx.request.body)
     if (!validateTargets(ctx, ids) || !validateCommand(ctx, command)) return
 
     const nodes = await resolveNodes(ids)
@@ -281,10 +531,16 @@ module.exports = {
       return
     }
 
-    await streamOperation(ctx, nodes, { command, timeout }, (node) => execOnNode(node, command, timeout))
+    const batchId = 'b_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
+    await streamOperation(
+      ctx,
+      nodes,
+      { command, timeout, transport },
+      makeExecFactory(command, timeout, transport, batchId)
+    )
   },
 
-  // 同步批量文件下发：SFTP 上传完成后汇总
+  // 同步批量文件下发：SFTP / 探针文件通道上传完成后汇总
   async upload(ctx) {
     const req = normalizeUploadRequest(ctx.request.body)
     if (!validateTargets(ctx, req.ids) || !validateUpload(ctx, req)) return
@@ -296,16 +552,8 @@ module.exports = {
       return
     }
 
-    const results = new Array(nodes.length)
-    let success = 0
-    let error = 0
-
-    await runPool(nodes, async (node, idx) => {
-      const r = await uploadToNode(node, req, req.timeout).promise
-      results[idx] = toResult(node, r)
-      if (r.status === 'success') success++
-      else error++
-    })
+    const batchId = 'u_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
+    const { results, success, error } = await runBatch(nodes, makeUploadFactory(req, req.transport, batchId))
 
     ctx.body = {
       status: 0,
@@ -326,11 +574,12 @@ module.exports = {
       return
     }
 
+    const batchId = 'u_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
     await streamOperation(
       ctx,
       nodes,
-      { filename: req.filename, remote_dir: req.remoteDir, bytes: req.data.length, timeout: req.timeout },
-      (node) => uploadToNode(node, req, req.timeout)
+      { filename: req.filename, remote_dir: req.remoteDir, bytes: req.data.length, timeout: req.timeout, transport: req.transport },
+      makeUploadFactory(req, req.transport, batchId)
     )
   }
 }

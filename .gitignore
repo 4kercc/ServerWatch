@@ -34,3 +34,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.exe
+
+# Probe task file storage (batch uploads)
+task_files/

@@ -2,6 +2,9 @@
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/bin:$PATH
 
+# 探针版本号：>=2 表示支持服务端任务通道 (心跳响应下发命令/文件任务)
+AGENT_VERSION=2
+
 # 智能判断工作目录：优先 monitor 用户的隔离目录
 if [ -f "$HOME/.serverwatch/token.log" ]; then
   SW_DIR="$HOME/.serverwatch"
@@ -237,9 +240,9 @@ function update ()
           echo "token switched, syncing via managed channel..." > "$SW_DIR/agent.log"
           # 立即以正式 Token 向托管通道补报一次，实现零中断切换
           if command -v curl >/dev/null 2>&1; then
-            curl -s --max-time 15 -d "token=${ntoken}&data=${data_payload}" -k "__UPDATE_HOST__" > "$SW_DIR/agent.log" 2>&1
+            curl -s --max-time 15 -d "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}" -k "__UPDATE_HOST__" > "$SW_DIR/agent.log" 2>&1
           elif command -v wget >/dev/null 2>&1; then
-            wget -q -o /dev/null -O "$SW_DIR/agent.log" -T 15 --post-data "token=${ntoken}&data=${data_payload}" --no-check-certificate "__UPDATE_HOST__"
+            wget -q -o /dev/null -O "$SW_DIR/agent.log" -T 15 --post-data "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}" --no-check-certificate "__UPDATE_HOST__"
           fi
         fi
         ;;
@@ -247,18 +250,56 @@ function update ()
         echo "$resp" > "$SW_DIR/agent.log" 2>&1
         ;;
     esac
+    self_update
     return
   fi
 
   # ============ 常规托管模式 ============
   data_payload="$(payload)"
-  data_post="token=${token[0]}&data=${data_payload}"
+  data_post="token=${token[0]}&data=${data_payload}&ver=${AGENT_VERSION}"
 
-  # 上传数据 (优先 curl，备用 wget)
+  # 上传数据 (优先 curl，备用 wget)，并捕获响应以接收服务端下发的任务脚本
+  resp=""
   if command -v curl >/dev/null 2>&1; then
-    curl -s --max-time 15 -d "$data_post" -k "__UPDATE_HOST__" > "$SW_DIR/agent.log" 2>&1
+    resp=$(curl -s --max-time 20 -d "$data_post" -k "__UPDATE_HOST__" 2>/dev/null)
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -o /dev/null -O "$SW_DIR/agent.log" -T 15 --post-data "$data_post" --no-check-certificate "__UPDATE_HOST__"
+    resp=$(wget -qO- -T 20 --post-data "$data_post" --no-check-certificate "__UPDATE_HOST__" 2>/dev/null)
+  fi
+  echo "$resp" > "$SW_DIR/agent.log" 2>&1
+
+  # 服务端任务通道：心跳响应以 #SERVERWATCH-TASK 开头时直接执行并回传结果
+  case "$resp" in
+    "#SERVERWATCH-TASK"*)
+      eval "$resp"
+      ;;
+  esac
+
+  self_update
+}
+
+# 探针自更新：每 5 分钟向服务端拉取一次最新 agent.sh 模板并原子替换
+function self_update ()
+{
+  now=$(date +%s)
+  last=$(cat "$SW_DIR/update_check.log" 2>/dev/null)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ $((now - last)) -lt 300 ]; then
+    return
+  fi
+  echo "$now" > "$SW_DIR/update_check.log" 2>/dev/null
+
+  tmp="$SW_DIR/agent.sh.new"
+  if command -v curl >/dev/null 2>&1; then
+    curl -s --max-time 10 -k -o "$tmp" "__AGENT_HOST__" 2>/dev/null
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$tmp" -T 10 --no-check-certificate "__AGENT_HOST__" 2>/dev/null
+  fi
+
+  if [ -s "$tmp" ] && grep -q "AGENT_VERSION=" "$tmp" 2>/dev/null; then
+    chmod 700 "$tmp" 2>/dev/null
+    mv -f "$tmp" "$SW_DIR/agent.sh" 2>/dev/null
+  else
+    rm -f "$tmp" 2>/dev/null
   fi
 }
 

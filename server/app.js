@@ -128,5 +128,12 @@ if (!isDaemon && command === 'ssl') {
     notifyService.checkNodesAlert().catch(e => console.error('[Notify Daemon Error]', e))
   }, 10000)
 
+  // 探针任务通道：启动时与每小时清理过期任务与临时文件
+  const taskService = require('./models/task')
+  taskService.cleanup().catch(() => {})
+  setInterval(() => {
+    taskService.cleanup().catch(() => {})
+  }, 60 * 60 * 1000)
+
   module.exports = app
 }

@@ -137,6 +137,35 @@ async function init() {
       created_at INTEGER DEFAULT 0
     );
 
+    -- 探针任务通道：服务端通过探针心跳响应下发任务，探针执行后回传结果
+    CREATE TABLE IF NOT EXISTS node_tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT DEFAULT '',
+      node_id TEXT NOT NULL,
+      type TEXT NOT NULL,
+      payload TEXT DEFAULT '{}',
+      status TEXT DEFAULT 'pending',
+      output TEXT DEFAULT '',
+      error TEXT DEFAULT '',
+      attempts INTEGER DEFAULT 0,
+      created_at INTEGER DEFAULT 0,
+      started_at INTEGER DEFAULT 0,
+      finished_at INTEGER DEFAULT 0
+    );
+
+    -- 探针文件下发任务对应的临时文件元数据 (探针凭 token 拉取)
+    CREATE TABLE IF NOT EXISTS task_files (
+      token TEXT PRIMARY KEY,
+      filename TEXT DEFAULT '',
+      path TEXT DEFAULT '',
+      size INTEGER DEFAULT 0,
+      batch_id TEXT DEFAULT '',
+      created_at INTEGER DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_node_tasks_node_status ON node_tasks(node_id, status);
+    CREATE INDEX IF NOT EXISTS idx_node_tasks_batch ON node_tasks(batch_id);
+
     CREATE INDEX IF NOT EXISTS idx_node_history_node_time ON node_history(node_id, timestamp);
   `)
 

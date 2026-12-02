@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   X, Terminal, Play, Square, CheckCircle2, XCircle, Clock, Loader2,
   Download, Search, ShieldCheck, ShieldAlert, Server as ServerIcon,
-  UploadCloud, FileUp, FileText, Trash2
+  UploadCloud, FileUp, FileText, Trash2, Bot, KeyRound
 } from 'lucide-react'
 
 const PRESETS = [
@@ -55,6 +55,15 @@ function nodeKey(n) {
   return n.index_id || n.id
 }
 
+// 节点可用通道：SSH 凭据 / 新版探针任务通道 (agent_version >= 2) / 旧版探针
+function getCapability(n) {
+  const hasSsh = Boolean(n.ssh_ready)
+  const ver = parseInt((n.snapshot || {}).agent_version, 10) || 0
+  const hasAgent = Boolean(n.installed) && ver >= 2
+  const legacyAgent = Boolean(n.installed) && ver < 2
+  return { hasSsh, hasAgent, legacyAgent, ver }
+}
+
 function formatBytes(n) {
   if (!n) return '0 B'
   if (n < 1024) return `${n} B`
@@ -64,6 +73,7 @@ function formatBytes(n) {
 
 export default function BatchCommandModal({ open, onClose, nodes = [] }) {
   const [tab, setTab] = useState('command') // command | file
+  const [transportMode, setTransportMode] = useState('auto') // auto | ssh | agent
   const [selected, setSelected] = useState(() => new Set())
   const [search, setSearch] = useState('')
   const [locationFilter, setLocationFilter] = useState('all')
@@ -80,6 +90,8 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
   const [remoteDir, setRemoteDir] = useState('/tmp')
   const [fileMode, setFileMode] = useState('0644')
   const [uploadTimeout, setUploadTimeout] = useState(30)
+  const [postCommand, setPostCommand] = useState('')
+  const [postCommandTimeout, setPostCommandTimeout] = useState(10)
   const [dragOver, setDragOver] = useState(false)
   const [preparing, setPreparing] = useState(false)
 
@@ -308,9 +320,9 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
     const targets = nodes.filter(n => selected.has(nodeKey(n)))
     await runStream(
       '/api/batch/exec/stream',
-      { ids: targets.map(nodeKey), command: cmd, timeout: timeoutSec },
+      { ids: targets.map(nodeKey), command: cmd, timeout: timeoutSec, transport: transportMode },
       targets,
-      '⚡ 正在建立 SSH 连接并下发命令...'
+      '⚡ 正在通过 SSH / 探针通道下发命令...'
     )
   }
 
@@ -334,10 +346,13 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
           remote_dir: remoteDir.trim(),
           mode: fileMode,
           content_base64: base64,
-          timeout: uploadTimeout
+          timeout: uploadTimeout,
+          command: postCommand.trim(),
+          command_timeout: postCommandTimeout,
+          transport: transportMode
         },
         targets,
-        '📦 正在建立 SFTP 连接并上传文件...'
+        '📦 正在通过 SSH / 探针通道传输文件...'
       )
     } catch (e) {
       setError(e.message || '读取文件失败')
@@ -444,6 +459,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
               {filteredNodes.map(n => {
                 const key = nodeKey(n)
                 const checked = selected.has(key)
+                const cap = getCapability(n)
                 return (
                   <label
                     key={key}
@@ -454,10 +470,14 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                     <input type="checkbox" checked={checked} onChange={() => toggle(key)} className="accent-primary flex-shrink-0" />
                     <span className="truncate font-medium" title={n.label}>{n.label || '未命名主机'}</span>
                     <span className="ml-auto font-mono text-[10px] opacity-60 flex-shrink-0">{key}</span>
-                    {n.ssh_ready ? (
-                      <ShieldCheck className="h-3 w-3 text-emerald-500 flex-shrink-0" title="已配置 SSH 凭据" />
-                    ) : (
-                      <ShieldAlert className="h-3 w-3 text-amber-500 flex-shrink-0" title="未配置 SSH 凭据" />
+                    {cap.hasSsh && (
+                      <ShieldCheck className="h-3 w-3 text-emerald-500 flex-shrink-0" title="SSH 通道可用" />
+                    )}
+                    {cap.hasAgent && (
+                      <Bot className="h-3 w-3 text-blue-400 flex-shrink-0" title={`探针 v${cap.ver} 任务通道可用`} />
+                    )}
+                    {!cap.hasSsh && !cap.hasAgent && (
+                      <ShieldAlert className={`h-3 w-3 flex-shrink-0 ${cap.legacyAgent ? 'text-amber-500' : 'text-red-400'}`} title={cap.legacyAgent ? '探针版本过低，请重新执行一键安装命令升级' : '无可用通道（未配置 SSH 且未安装探针）'} />
                     )}
                   </label>
                 )
@@ -483,7 +503,24 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
             </button>
           </div>
 
-          {/* 3. 操作配置 */}
+          {/* 3. 传输通道选择 */}
+          <div className="flex flex-wrap items-center gap-2 text-xs bg-card border border-border rounded-lg px-3 py-2">
+            <span className="text-muted-foreground font-medium">传输方式</span>
+            <select
+              value={transportMode}
+              onChange={(e) => setTransportMode(e.target.value)}
+              className="border border-border rounded-md px-2 py-1 bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+            >
+              <option value="auto">自动（有 SSH 凭据走 SSH，否则走探针）</option>
+              <option value="ssh">仅 SSH（root 权限，需配置凭据）</option>
+              <option value="agent">仅探针（monitor 权限，需新版探针）</option>
+            </select>
+            <span className="text-[11px] text-muted-foreground">
+              探针通道由 <code className="font-mono">monitor</code> 非 root 用户执行，无法完成需要 root 的操作（如 systemctl / 写入 /etc）。
+            </span>
+          </div>
+
+          {/* 4. 操作配置 */}
           {tab === 'command' ? (
             <div className="bg-card p-4 rounded-lg border border-border shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -611,6 +648,37 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                 </div>
               </div>
 
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-muted-foreground">上传成功后执行命令 (可选)</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-muted-foreground">命令超时</span>
+                    <select
+                      value={postCommandTimeout}
+                      onChange={(e) => setPostCommandTimeout(parseInt(e.target.value, 10))}
+                      className="text-[11px] border border-border rounded px-1.5 py-0.5 bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                    >
+                      <option value={0}>∞ 无限</option>
+                      <option value={5}>5 秒</option>
+                      <option value={10}>10 秒</option>
+                      <option value={30}>30 秒</option>
+                      <option value={60}>60 秒</option>
+                      <option value={300}>300 秒</option>
+                    </select>
+                  </div>
+                </div>
+                <textarea
+                  rows={2}
+                  value={postCommand}
+                  onChange={(e) => setPostCommand(e.target.value)}
+                  placeholder="例如：chmod +x /tmp/deploy.sh && bash /tmp/deploy.sh"
+                  className="w-full px-3 py-2 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary resize-y"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  仅当文件上传成功后才执行该命令；若上传失败将自动跳过，不会执行任何后续操作。
+                </p>
+              </div>
+
               <p className="text-[11px] text-muted-foreground">
                 远端目录不存在时会自动递归创建；同名文件将被覆盖；上传完成后会回读远端文件大小做完整性校验。
               </p>
@@ -705,6 +773,12 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                             </span>
                             {r.duration_ms > 0 && (
                               <div className="text-[10px] text-muted-foreground mt-1 font-mono">{r.duration_ms}ms</div>
+                            )}
+                            {r.transport === 'ssh' && (
+                              <div className="text-[10px] text-emerald-500 mt-0.5 font-mono">SSH</div>
+                            )}
+                            {r.transport === 'agent' && (
+                              <div className="text-[10px] text-blue-400 mt-0.5 font-mono">AGENT</div>
                             )}
                           </td>
                           <td className="p-2.5">
