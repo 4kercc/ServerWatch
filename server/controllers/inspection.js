@@ -12,6 +12,27 @@ const CONCURRENCY = 6
 const MAX_LIST = 5000 // 报告永久保存，列表接口最多返回 5000 条
 const NODE_TIMEOUT_SEC = 90
 
+// 容器/精简内核环境下常见的无害失败单元：
+// proc-sys-fs-binfmt_misc.mount 等由 systemd 自动生成，LXC/OpenVZ 或内核未启用
+// binfmt_misc 时会失败，但不影响服务器正常运行，不计入巡检告警。
+const BENIGN_FAILED_UNITS = new Set([
+  'proc-sys-fs-binfmt_misc.mount',
+  'proc-sys-fs-binfmt_misc.automount',
+  'sys-kernel-config.mount',
+  'sys-kernel-debug.mount',
+  'dev-hugepages.mount',
+  'dev-mqueue.mount',
+  'systemd-binfmt.service'
+])
+
+function splitFailedUnits(units) {
+  const all = Array.isArray(units) ? units : []
+  return {
+    actionable: all.filter((u) => !BENIGN_FAILED_UNITS.has(u)),
+    ignored: all.filter((u) => BENIGN_FAILED_UNITS.has(u))
+  }
+}
+
 let runningJob = null
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -175,8 +196,9 @@ function evaluate(data) {
     if (i.pct >= 90) warnings.push({ level: 'warn', text: 'inode ' + i.mount + ' 使用率 ' + i.pct + '%' })
   }
 
-  if (data.failedServices.length > 0) {
-    warnings.push({ level: 'warn', text: data.failedServices.length + ' 个 systemd 服务失败: ' + data.failedServices.slice(0, 5).join(', ') })
+  const failedUnits = splitFailedUnits(data.failedServices)
+  if (failedUnits.actionable.length > 0) {
+    warnings.push({ level: 'warn', text: failedUnits.actionable.length + ' 个 systemd 服务失败: ' + failedUnits.actionable.slice(0, 5).join(', ') })
   }
   if (data.time.ntp_sync === 'no') warnings.push({ level: 'warn', text: '系统时间未同步 (NTP)' })
   if (data.security.root_login === 'yes') warnings.push({ level: 'warn', text: 'SSH 允许 root 登录' })
@@ -345,6 +367,7 @@ function renderNodeCard(r) {
   const sec = d.security || {}
   const tm = d.time || {}
 
+  const failedUnits = splitFailedUnits(d.failedServices)
   return `
   <section class="node ${r.status}">
     <div class="node-head">
@@ -368,8 +391,13 @@ function renderNodeCard(r) {
     <div class="sec-line muted small">
       防火墙: ${esc(sec.firewall || 'unknown')} · SSH root 登录: ${esc(sec.root_login || 'unknown')} · UID 0 用户: ${esc(sec.uid0_users || '-')}
       ${d.systemState ? ' · systemd 状态: ' + esc(d.systemState) : ''}
-      ${d.failedServices && d.failedServices.length ? ' · 失败服务: ' + esc(d.failedServices.join(', ')) : ''}
+      ${failedUnits.actionable.length ? ' · 失败服务: ' + esc(failedUnits.actionable.join(', ')) : ''}
     </div>
+    ${failedUnits.ignored.length ? `
+    <div class="ignored-note muted small">
+      已忽略的系统级挂载/服务（通常无害）: ${esc(failedUnits.ignored.join(', '))}
+      ${failedUnits.ignored.includes('proc-sys-fs-binfmt_misc.mount') ? '<br/>binfmt_misc 挂载失败常见于 LXC/OpenVZ 容器或内核未启用 binfmt_misc，不影响常规监控；可在目标机执行 <code>systemctl reset-failed proc-sys-fs-binfmt_misc.mount</code> 清除当前失败状态。' : ''}
+    </div>` : ''}
   </section>`
 }
 
@@ -425,6 +453,8 @@ td{padding:7px 8px;border-bottom:1px solid #f1f5f9}
 .ports{display:flex;flex-wrap:wrap;gap:6px}
 .port{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:6px;padding:2px 7px;color:#334155}
 .sec-line{margin-top:12px;padding-top:10px;border-top:1px dashed #e5e7eb}
+.ignored-note{margin-top:8px;padding-top:8px;border-top:1px dashed #e5e7eb;line-height:1.6}
+.ignored-note code{background:#f1f5f9;padding:1px 4px;border-radius:4px;font-size:11.5px}
 .foot{margin-top:30px;text-align:center;color:#94a3b8;font-size:12px}
 @media (max-width:820px){.summary{grid-template-columns:repeat(2,1fr)}.metrics{grid-template-columns:repeat(2,1fr)}.two-col{grid-template-columns:1fr}.node-head{flex-direction:column}.node-meta{text-align:left}}
 @media print{body{background:#fff}.hero{box-shadow:none}.node{break-inside:avoid;box-shadow:none}.wrap{padding:0}}
