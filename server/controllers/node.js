@@ -269,8 +269,8 @@ module.exports = {
 
     let data = {
       id: shortid.generate(),
-      label: form.label,
-      ip: '',
+      label: (form.label || form.ip || '').trim() || '未命名主机',
+      ip: (form.ip || '').trim(),
       location: '',
       isp: '',
       remark: form.remark,
@@ -296,6 +296,73 @@ module.exports = {
       id: data.id,
       index_id: data.index_id
     }
+    ctx.body = result
+  },
+
+  // 快速批量添加节点：每项 { ip, port, user, password, key, label }
+  async batchCreate(ctx) {
+    const result = { status: 0, message: '成功', data: null }
+    const form = ctx.request.body || {}
+    const list = Array.isArray(form.servers) ? form.servers : []
+
+    if (!list.length) {
+      result.status = 400
+      result.message = '没有可添加的服务器'
+      ctx.body = result
+      return
+    }
+    if (list.length > 200) {
+      result.status = 400
+      result.message = '单次最多快速添加 200 台服务器'
+      ctx.body = result
+      return
+    }
+
+    const created = []
+    const skipped = []
+
+    for (const item of list) {
+      const ip = String(item.ip || '').trim()
+      if (!ip || /\s/.test(ip) || ip.length > 255) {
+        skipped.push({ ip, reason: 'IP/域名无效' })
+        continue
+      }
+      const exists = await service.findAnyByIp(ip)
+      if (exists) {
+        skipped.push({ ip, reason: exists.discovered ? '已存在于待认领列表' : 'IP 已存在' })
+        continue
+      }
+
+      const port = parseInt(item.port, 10)
+      const data = {
+        id: shortid.generate(),
+        label: String(item.label || ip).trim() || ip,
+        ip,
+        location: '',
+        isp: '',
+        remark: form.remark || '快速添加',
+        ssh_port: (port > 0 && port < 65536) ? port : 22,
+        ssh_user: String(item.user || '').trim() || 'root',
+        ssh_password: String(item.password || ''),
+        ssh_key: String(item.key || ''),
+        online: false,
+        installed: false,
+        time_response: 0,
+        time_record: 0,
+        update_interval: form.update_interval || 5,
+        record_interval: form.record_interval || 60,
+        record_limit: form.record_limit || 1440,
+        recordable: 1,
+        history: [],
+        snapshot: {}
+      }
+
+      await service.createNode(data)
+      created.push({ id: data.id, index_id: data.index_id, ip, label: data.label })
+    }
+
+    result.message = `成功添加 ${created.length} 台` + (skipped.length ? `，跳过 ${skipped.length} 台` : '')
+    result.data = { created, skipped, total: list.length }
     ctx.body = result
   },
 

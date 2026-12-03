@@ -1,10 +1,12 @@
 import React, { useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import http from '../lib/http'
-import { Server, ArrowLeft, Plus, Clock, Database, HardDrive, CheckCircle2, AlertCircle, Lock, KeyRound } from 'lucide-react'
+import QuickAddModal from '../components/QuickAddModal'
+import { Server, ArrowLeft, Plus, Clock, Database, HardDrive, CheckCircle2, AlertCircle, Lock, KeyRound, Zap } from 'lucide-react'
 
 export default function ServerCreate() {
   const navigate = useNavigate()
+  const [quickOpen, setQuickOpen] = useState(false)
   const [form, setForm] = useState({
     label: '',
     update_interval: 5,
@@ -69,12 +71,19 @@ export default function ServerCreate() {
         >
           <ArrowLeft className="h-4 w-4" />
         </Link>
-        <div>
+        <div className="flex-1">
           <h1 className="text-xl font-bold text-foreground">添加监控节点</h1>
           <p className="text-xs text-muted-foreground mt-0.5">
             配置采集频率与历史入库策略，生成自动化安装探针脚本
           </p>
         </div>
+        <button
+          onClick={() => setQuickOpen(true)}
+          className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-border bg-card hover:bg-muted text-xs font-semibold text-foreground transition shadow-sm"
+        >
+          <Zap className="h-4 w-4 text-amber-400" />
+          快速添加
+        </button>
       </div>
 
       {error && (
@@ -280,6 +289,20 @@ export default function ServerCreate() {
         </div>
 
       </form>
+
+      <QuickAddModal
+        open={quickOpen}
+        onClose={() => setQuickOpen(false)}
+        onCreated={(res) => {
+          setQuickOpen(false)
+          const created = res.created || []
+          if (created.length === 1) {
+            navigate(`/server/${created[0].index_id || created[0].id}`)
+          } else {
+            navigate('/servers')
+          }
+        }}
+      />
 
     </div>
   )

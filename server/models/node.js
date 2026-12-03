@@ -315,6 +315,13 @@ const node = {
     return row ? parseNodeRow(row) : null
   },
 
+  // 任意状态下按 IP 查询 (快速添加去重：已存在或待认领都视为重复)
+  async findAnyByIp(ip) {
+    await sqlite.init()
+    const row = sqlite.queryOne('SELECT * FROM nodes WHERE ip = ? LIMIT 1', [String(ip || '')])
+    return row ? parseNodeRow(row) : null
+  },
+
   // 待认领嗅探节点：仅刷新实时快照与在线状态 (不写入历史时序，避免未认领垃圾数据膨胀)
   async updateDiscoveredSnapshot(idOrIndex, data) {
     await sqlite.init()
