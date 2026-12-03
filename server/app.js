@@ -135,5 +135,12 @@ if (!isDaemon && command === 'ssl') {
     taskService.cleanup().catch(() => {})
   }, 60 * 60 * 1000)
 
+  // 巡检报告：清理中断任务 + 每 30 秒检查一次每日定时巡检
+  const inspectionService = require('./controllers/inspection')
+  inspectionService.recover().catch(() => {})
+  setInterval(() => {
+    inspectionService.tickSchedule().catch(e => console.error('[Inspection Scheduler]', e))
+  }, 30 * 1000)
+
   module.exports = app
 }

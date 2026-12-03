@@ -37,3 +37,6 @@ Thumbs.db
 
 # Probe task file storage (batch uploads)
 task_files/
+
+# Inspection reports
+reports/

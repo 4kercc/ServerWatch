@@ -21,6 +21,10 @@ var cfg = {
   "domain": "",
   "ssl": false,
   "guest_mode": true, // 默认开启访客模式
+  "inspection": {
+    "enabled": false,
+    "time": "03:00"
+  },
   "alert": {
     "fail_count": 3,
     "offline_duration": 100,
@@ -99,6 +103,11 @@ function init(instance){
           smtp_pass: "",
           smtp_to: ""
         }, cfg.alert)
+      }
+      if (!cfg.inspection || typeof cfg.inspection !== 'object') {
+        cfg.inspection = { enabled: false, time: '03:00' }
+      } else {
+        cfg.inspection = Object.assign({ enabled: false, time: '03:00' }, cfg.inspection)
       }
       fs.writeFileSync(config_path, JSON.stringify(cfg, null, 2))
     } catch(e) {}

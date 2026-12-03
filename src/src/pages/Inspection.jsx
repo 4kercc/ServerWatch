@@ -1,0 +1,370 @@
+import React, { useEffect, useRef, useState } from 'react'
+import http from '../lib/http'
+import {
+  ClipboardCheck, Play, Download, Eye, Trash2, RefreshCw, Clock,
+  AlertCircle, CheckCircle2, Loader2, CalendarClock, FileText
+} from 'lucide-react'
+
+function formatTime(ts) {
+  if (!ts) return '-'
+  return new Date(ts).toLocaleString('zh-CN', { hour12: false })
+}
+
+function StatusBadge({ status }) {
+  if (status === 'running') {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-500/10 text-blue-400 border border-blue-500/20">
+        <Loader2 className="h-3 w-3 animate-spin" /> 巡检中
+      </span>
+    )
+  }
+  if (status === 'error') {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-500/10 text-red-400 border border-red-500/20">
+        <AlertCircle className="h-3 w-3" /> 失败
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
+      <CheckCircle2 className="h-3 w-3" /> 已完成
+    </span>
+  )
+}
+
+export default function Inspection() {
+  const [loading, setLoading] = useState(true)
+  const [overview, setOverview] = useState({ schedule: { enabled: false, time: '03:00' }, reports: [], running: null })
+  const [schedule, setSchedule] = useState({ enabled: false, time: '03:00' })
+  const [savingSchedule, setSavingSchedule] = useState(false)
+  const [running, setRunning] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const pollRef = useRef(null)
+
+  const fetchOverview = async (silent = false) => {
+    try {
+      const res = await http.get('/api/inspection/overview')
+      if (res && res.data) {
+        setOverview(res.data)
+        if (!silent) setSchedule(res.data.schedule || { enabled: false, time: '03:00' })
+        setRunning(Boolean(res.data.running))
+        const hasRunning = res.data.running || (res.data.reports || []).some(r => r.status === 'running')
+        if (hasRunning && !pollRef.current) {
+          startPolling()
+        } else if (!hasRunning && pollRef.current) {
+          clearInterval(pollRef.current)
+          pollRef.current = null
+        }
+      }
+    } catch (e) {
+      if (!silent) setError('获取巡检数据失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    fetchOverview()
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current)
+    }
+  }, [])
+
+  const startPolling = () => {
+    if (pollRef.current) return
+    pollRef.current = setInterval(() => fetchOverview(true), 3000)
+  }
+
+  const handleRun = async () => {
+    setError('')
+    setNotice('')
+    try {
+      await http.post('/api/inspection/run', {})
+      setRunning(true)
+      setNotice('巡检任务已启动，正在并发采集各节点数据...')
+      await fetchOverview(true)
+      startPolling()
+    } catch (e) {
+      setError('启动巡检失败')
+    }
+  }
+
+  const handleSaveSchedule = async () => {
+    setSavingSchedule(true)
+    setError('')
+    setNotice('')
+    try {
+      const res = await http.post('/api/inspection/schedule', {
+        enabled: schedule.enabled,
+        time: schedule.time
+      })
+      if (res && res.status === 0) {
+        setNotice(schedule.enabled ? `已开启每日 ${schedule.time} 自动巡检` : '已关闭每日自动巡检')
+        await fetchOverview(true)
+      } else {
+        setError(res?.message || '保存定时设置失败')
+      }
+    } catch (e) {
+      setError('保存定时设置失败')
+    } finally {
+      setSavingSchedule(false)
+    }
+  }
+
+  const fetchReportBlob = async (id) => {
+    const blob = await http.get(`/api/inspection/report/${id}/download`, { responseType: 'blob' })
+    return blob instanceof Blob ? blob : new Blob([blob], { type: 'text/html;charset=utf-8' })
+  }
+
+  const handleView = async (report) => {
+    try {
+      const blob = await fetchReportBlob(report.id)
+      const url = URL.createObjectURL(blob)
+      window.open(url, '_blank')
+      setTimeout(() => URL.revokeObjectURL(url), 60 * 1000)
+    } catch (e) {
+      setError('打开报告失败')
+    }
+  }
+
+  const handleDownload = async (report) => {
+    try {
+      const blob = await fetchReportBlob(report.id)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `serverwatch-inspection-${report.id}.html`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      setError('下载报告失败')
+    }
+  }
+
+  const handleRemove = async (report) => {
+    if (!window.confirm(`确定删除 ${formatTime(report.created_at)} 的巡检报告？`)) return
+    try {
+      await http.delete(`/api/inspection/report/${report.id}`)
+      await fetchOverview(true)
+    } catch (e) {
+      setError('删除报告失败')
+    }
+  }
+
+  const reports = overview.reports || []
+  const latest = reports.find(r => r.status === 'ready')
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-6">
+      {/* 头部 */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border/60 pb-5">
+        <div className="flex items-center gap-3">
+          <div className="h-10 w-10 rounded-xl bg-primary/10 text-primary border border-primary/20 flex items-center justify-center">
+            <ClipboardCheck className="h-5 w-5" />
+          </div>
+          <div>
+            <h1 className="text-xl font-bold text-foreground">巡检报告</h1>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              一键巡检所有已接入节点，覆盖 CPU / 内存 / 磁盘 / 进程 / 端口 / 服务 / 安全基线
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => fetchOverview()}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-card hover:bg-muted text-xs font-medium text-muted-foreground hover:text-foreground transition"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
+          <button
+            onClick={handleRun}
+            disabled={running}
+            className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold shadow-sm transition ${
+              running ? 'bg-muted text-muted-foreground cursor-not-allowed' : 'bg-primary text-primary-foreground hover:bg-primary/90'
+            }`}
+          >
+            {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+            {running ? '巡检进行中...' : '立即巡检'}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3.5 bg-red-500/10 border border-red-500/20 text-red-400 rounded-lg text-xs flex items-center gap-2">
+          <AlertCircle className="h-4 w-4 flex-shrink-0" />
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-lg text-xs flex items-center gap-2">
+          <CheckCircle2 className="h-4 w-4 flex-shrink-0" />
+          {notice}
+        </div>
+      )}
+
+      {/* 定时任务与概览 */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 bg-card border border-border rounded-xl p-5 shadow-sm space-y-4">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="h-4 w-4 text-muted-foreground" />
+            <h2 className="text-sm font-semibold text-foreground">每日自动巡检</h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={schedule.enabled}
+                onChange={(e) => setSchedule({ ...schedule, enabled: e.target.checked })}
+                className="accent-primary"
+              />
+              开启每日定时巡检
+            </label>
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Clock className="h-3.5 w-3.5" />
+              <span>每天</span>
+              <input
+                type="time"
+                value={schedule.time}
+                onChange={(e) => setSchedule({ ...schedule, time: e.target.value })}
+                className="px-2.5 py-1.5 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+              />
+              <span>自动执行一次</span>
+            </div>
+            <button
+              onClick={handleSaveSchedule}
+              disabled={savingSchedule}
+              className="px-3.5 py-1.5 rounded-md bg-muted text-foreground hover:bg-muted/80 text-xs font-medium transition disabled:opacity-50"
+            >
+              {savingSchedule ? '保存中...' : '保存定时设置'}
+            </button>
+          </div>
+          <p className="text-[11px] text-muted-foreground leading-relaxed">
+            巡检范围：所有已安装探针的节点。有 SSH 凭据优先走 SSH，否则通过探针心跳通道执行；报告保留最近 30 份，可在下方在线查看或下载 HTML。
+          </p>
+        </div>
+
+        <div className="bg-card border border-border rounded-xl p-5 shadow-sm">
+          <h2 className="text-sm font-semibold text-foreground mb-3">最近一次巡检</h2>
+          {latest ? (
+            <div className="space-y-2">
+              <div className="text-xs text-muted-foreground">{formatTime(latest.created_at)} · {latest.trigger_type === 'scheduled' ? '定时触发' : '手动触发'}</div>
+              <div className="grid grid-cols-4 gap-2 text-center">
+                <div className="rounded-lg bg-muted/40 border border-border/60 py-2">
+                  <div className="text-lg font-bold text-foreground">{latest.total}</div>
+                  <div className="text-[10px] text-muted-foreground">节点</div>
+                </div>
+                <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/20 py-2">
+                  <div className="text-lg font-bold text-emerald-500">{latest.ok_count}</div>
+                  <div className="text-[10px] text-muted-foreground">正常</div>
+                </div>
+                <div className="rounded-lg bg-amber-500/10 border border-amber-500/20 py-2">
+                  <div className="text-lg font-bold text-amber-500">{latest.warn_count}</div>
+                  <div className="text-[10px] text-muted-foreground">警告</div>
+                </div>
+                <div className="rounded-lg bg-red-500/10 border border-red-500/20 py-2">
+                  <div className="text-lg font-bold text-red-500">{latest.fail_count}</div>
+                  <div className="text-[10px] text-muted-foreground">异常</div>
+                </div>
+              </div>
+              <button
+                onClick={() => handleView(latest)}
+                className="w-full mt-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-muted/40 hover:bg-muted text-xs font-medium text-foreground transition"
+              >
+                <Eye className="h-3.5 w-3.5" /> 查看最新报告
+              </button>
+            </div>
+          ) : (
+            <div className="text-xs text-muted-foreground py-6 text-center">
+              还没有巡检报告，点击右上角「立即巡检」生成第一份
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 报告列表 */}
+      <div className="bg-card border border-border rounded-xl shadow-sm overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border/60">
+          <div className="flex items-center gap-2">
+            <FileText className="h-4 w-4 text-muted-foreground" />
+            <span className="text-sm font-semibold text-foreground">历史报告</span>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-mono">{reports.length}</span>
+          </div>
+          <span className="text-[11px] text-muted-foreground">最多保留 30 份</span>
+        </div>
+
+        {loading ? (
+          <div className="flex items-center justify-center gap-2 py-16 text-muted-foreground text-sm">
+            <Loader2 className="h-5 w-5 animate-spin" /> 正在加载...
+          </div>
+        ) : reports.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-16 text-center px-6">
+            <ClipboardCheck className="h-10 w-10 text-muted-foreground/50 mb-3" />
+            <p className="text-sm font-medium text-foreground">暂无巡检报告</p>
+            <p className="text-xs text-muted-foreground mt-1">点击「立即巡检」对所有节点执行一次全面体检</p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground border-b border-border/60">
+                  <th className="px-5 py-3 font-medium">生成时间</th>
+                  <th className="px-4 py-3 font-medium">触发方式</th>
+                  <th className="px-4 py-3 font-medium">节点</th>
+                  <th className="px-4 py-3 font-medium">正常 / 警告 / 异常</th>
+                  <th className="px-4 py-3 font-medium">状态</th>
+                  <th className="px-5 py-3 font-medium text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reports.map(r => (
+                  <tr key={r.id} className="border-b border-border/40 hover:bg-muted/30 transition">
+                    <td className="px-5 py-3.5 font-mono text-xs text-foreground">{formatTime(r.created_at)}</td>
+                    <td className="px-4 py-3.5 text-xs text-muted-foreground">{r.trigger_type === 'scheduled' ? '每日定时' : '手动触发'}</td>
+                    <td className="px-4 py-3.5 text-xs text-foreground">{r.total}</td>
+                    <td className="px-4 py-3.5 text-xs">
+                      <span className="text-emerald-500 font-semibold">{r.ok_count}</span>
+                      <span className="text-muted-foreground"> / </span>
+                      <span className="text-amber-500 font-semibold">{r.warn_count}</span>
+                      <span className="text-muted-foreground"> / </span>
+                      <span className="text-red-500 font-semibold">{r.fail_count}</span>
+                    </td>
+                    <td className="px-4 py-3.5"><StatusBadge status={r.status} /></td>
+                    <td className="px-5 py-3.5">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          onClick={() => handleView(r)}
+                          disabled={r.status !== 'ready'}
+                          className="p-1.5 rounded-md bg-muted hover:bg-muted/70 text-foreground transition disabled:opacity-40"
+                          title="在线查看"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          onClick={() => handleDownload(r)}
+                          disabled={r.status !== 'ready'}
+                          className="p-1.5 rounded-md bg-muted hover:bg-muted/70 text-foreground transition disabled:opacity-40"
+                          title="下载 HTML"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          onClick={() => handleRemove(r)}
+                          className="p-1.5 rounded-md bg-red-500/10 hover:bg-red-500/20 text-red-500 transition"
+                          title="删除报告"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

@@ -166,6 +166,22 @@ async function init() {
     CREATE INDEX IF NOT EXISTS idx_node_tasks_node_status ON node_tasks(node_id, status);
     CREATE INDEX IF NOT EXISTS idx_node_tasks_batch ON node_tasks(batch_id);
 
+    -- 巡检报告：一键/定时生成，HTML 文件落盘，元数据入库
+    CREATE TABLE IF NOT EXISTS inspection_reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT DEFAULT '',
+      created_at INTEGER DEFAULT 0,
+      trigger_type TEXT DEFAULT 'manual',
+      status TEXT DEFAULT 'running',
+      total INTEGER DEFAULT 0,
+      ok_count INTEGER DEFAULT 0,
+      warn_count INTEGER DEFAULT 0,
+      fail_count INTEGER DEFAULT 0,
+      summary TEXT DEFAULT '{}',
+      error TEXT DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_inspection_created ON inspection_reports(created_at DESC);
+
     CREATE INDEX IF NOT EXISTS idx_node_history_node_time ON node_history(node_id, timestamp);
   `)
 
