@@ -23,7 +23,8 @@ var cfg = {
   "guest_mode": true, // 默认开启访客模式
   "inspection": {
     "enabled": false,
-    "time": "03:00"
+    "time": "03:00",
+    "ignore_units": []
   },
   "alert": {
     "fail_count": 3,
@@ -105,9 +106,10 @@ function init(instance){
         }, cfg.alert)
       }
       if (!cfg.inspection || typeof cfg.inspection !== 'object') {
-        cfg.inspection = { enabled: false, time: '03:00' }
+        cfg.inspection = { enabled: false, time: '03:00', ignore_units: [] }
       } else {
-        cfg.inspection = Object.assign({ enabled: false, time: '03:00' }, cfg.inspection)
+        cfg.inspection = Object.assign({ enabled: false, time: '03:00', ignore_units: [] }, cfg.inspection)
+        if (!Array.isArray(cfg.inspection.ignore_units)) cfg.inspection.ignore_units = []
       }
       fs.writeFileSync(config_path, JSON.stringify(cfg, null, 2))
     } catch(e) {}

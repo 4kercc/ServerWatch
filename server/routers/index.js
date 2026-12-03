@@ -58,6 +58,7 @@ router.post('/api/batch/file/finish', authorize.check, batch.fileFinish)
 router.get('/api/inspection/overview', authorize.check, inspection.overview)
 router.post('/api/inspection/run', authorize.check, inspection.run)
 router.post('/api/inspection/schedule', authorize.check, inspection.schedule)
+router.post('/api/inspection/ignore', authorize.check, inspection.ignore)
 router.get('/api/inspection/report/:id/download', authorize.check, inspection.download)
 router.delete('/api/inspection/report/:id', authorize.check, inspection.remove)
 

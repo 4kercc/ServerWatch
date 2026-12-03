@@ -33,6 +33,20 @@ function splitFailedUnits(units) {
   }
 }
 
+// 用户自定义忽略规则：支持精确 unit 名与 * 通配符（如 *.mount、apt-daily*.service）
+function matchUnitPattern(unit, pattern) {
+  const p = String(pattern || '').trim()
+  if (!p) return false
+  if (!p.includes('*')) return unit === p
+  const regex = new RegExp('^' + p.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$')
+  return regex.test(unit)
+}
+
+function isUserIgnored(unit, patterns) {
+  if (!Array.isArray(patterns) || !patterns.length) return false
+  return patterns.some((p) => matchUnitPattern(unit, p))
+}
+
 let runningJob = null
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -173,7 +187,7 @@ function parseOutput(raw) {
   return data
 }
 
-function evaluate(data) {
+function evaluate(data, ignorePatterns = []) {
   const warnings = []
   const mem = parseInt(data.mem.used_pct, 10) || 0
   const swap = parseInt(data.mem.swap_used_pct, 10) || 0
@@ -196,9 +210,12 @@ function evaluate(data) {
     if (i.pct >= 90) warnings.push({ level: 'warn', text: 'inode ' + i.mount + ' 使用率 ' + i.pct + '%' })
   }
 
-  const failedUnits = splitFailedUnits(data.failedServices)
-  if (failedUnits.actionable.length > 0) {
-    warnings.push({ level: 'warn', text: failedUnits.actionable.length + ' 个 systemd 服务失败: ' + failedUnits.actionable.slice(0, 5).join(', ') })
+  const allFailed = Array.isArray(data.failedServices) ? data.failedServices : []
+  const failedIgnoredBenign = allFailed.filter((u) => BENIGN_FAILED_UNITS.has(u))
+  const failedIgnoredUser = allFailed.filter((u) => !BENIGN_FAILED_UNITS.has(u) && isUserIgnored(u, ignorePatterns))
+  const failedActionable = allFailed.filter((u) => !BENIGN_FAILED_UNITS.has(u) && !isUserIgnored(u, ignorePatterns))
+  if (failedActionable.length > 0) {
+    warnings.push({ level: 'warn', text: failedActionable.length + ' 个 systemd 服务失败: ' + failedActionable.slice(0, 5).join(', ') })
   }
   if (data.time.ntp_sync === 'no') warnings.push({ level: 'warn', text: '系统时间未同步 (NTP)' })
   if (data.security.root_login === 'yes') warnings.push({ level: 'warn', text: 'SSH 允许 root 登录' })
@@ -207,7 +224,7 @@ function evaluate(data) {
   }
 
   const status = warnings.some(w => w.level === 'fail') ? 'fail' : (warnings.length ? 'warn' : 'ok')
-  return { status, warnings }
+  return { status, warnings, failedActionable, failedIgnoredBenign, failedIgnoredUser }
 }
 
 function detectCapability(node) {
@@ -236,7 +253,7 @@ async function runAgentTask(node, command, timeoutSec) {
   return { status: 'timeout', error: '等待探针执行超时（探针可能离线）' }
 }
 
-async function inspectNode(node) {
+async function inspectNode(node, ignorePatterns = []) {
   const startedAt = Date.now()
   const cap = detectCapability(node)
   const b64 = Buffer.from(INSPECT_SCRIPT, 'utf8').toString('base64')
@@ -278,11 +295,14 @@ async function inspectNode(node) {
   }
 
   const data = parseOutput(result.output)
-  const evaluated = evaluate(data)
+  const evaluated = evaluate(data, ignorePatterns)
   return {
     node, transport, data,
     status: evaluated.status,
     warnings: evaluated.warnings,
+    failedActionable: evaluated.failedActionable,
+    failedIgnoredBenign: evaluated.failedIgnoredBenign,
+    failedIgnoredUser: evaluated.failedIgnoredUser,
     duration_ms: Date.now() - startedAt
   }
 }
@@ -367,7 +387,9 @@ function renderNodeCard(r) {
   const sec = d.security || {}
   const tm = d.time || {}
 
-  const failedUnits = splitFailedUnits(d.failedServices)
+  const failedActionable = r.failedActionable || []
+  const failedIgnoredBenign = r.failedIgnoredBenign || []
+  const failedIgnoredUser = r.failedIgnoredUser || []
   return `
   <section class="node ${r.status}">
     <div class="node-head">
@@ -391,17 +413,18 @@ function renderNodeCard(r) {
     <div class="sec-line muted small">
       防火墙: ${esc(sec.firewall || 'unknown')} · SSH root 登录: ${esc(sec.root_login || 'unknown')} · UID 0 用户: ${esc(sec.uid0_users || '-')}
       ${d.systemState ? ' · systemd 状态: ' + esc(d.systemState) : ''}
-      ${failedUnits.actionable.length ? ' · 失败服务: ' + esc(failedUnits.actionable.join(', ')) : ''}
+      ${failedActionable.length ? ' · 失败服务: ' + esc(failedActionable.join(', ')) : ''}
     </div>
-    ${failedUnits.ignored.length ? `
+    ${(failedIgnoredBenign.length || failedIgnoredUser.length) ? `
     <div class="ignored-note muted small">
-      已忽略的系统级挂载/服务（通常无害）: ${esc(failedUnits.ignored.join(', '))}
-      ${failedUnits.ignored.includes('proc-sys-fs-binfmt_misc.mount') ? '<br/>binfmt_misc 挂载失败常见于 LXC/OpenVZ 容器或内核未启用 binfmt_misc，不影响常规监控；可在目标机执行 <code>systemctl reset-failed proc-sys-fs-binfmt_misc.mount</code> 清除当前失败状态。' : ''}
+      ${failedIgnoredUser.length ? `已按忽略清单忽略: ${esc(failedIgnoredUser.join(', '))}<br/>` : ''}
+      ${failedIgnoredBenign.length ? `已忽略的系统级挂载/服务（通常无害）: ${esc(failedIgnoredBenign.join(', '))}` : ''}
+      ${failedIgnoredBenign.includes('proc-sys-fs-binfmt_misc.mount') ? '<br/>binfmt_misc 挂载失败常见于 LXC/OpenVZ 容器或内核未启用 binfmt_misc，不影响常规监控；可在目标机执行 <code>systemctl reset-failed proc-sys-fs-binfmt_misc.mount</code> 清除当前失败状态。' : ''}
     </div>` : ''}
   </section>`
 }
 
-function renderHtml({ results, triggerType, createdAt }) {
+function renderHtml({ results, triggerType, createdAt, ignoreUnits = [] }) {
   const total = results.length
   const ok = results.filter(r => r.status === 'ok').length
   const warn = results.filter(r => r.status === 'warn').length
@@ -461,7 +484,7 @@ td{padding:7px 8px;border-bottom:1px solid #f1f5f9}
 </style></head><body><div class="wrap">
 <div class="hero">
   <h1>ServerWatch 服务器巡检报告</h1>
-  <p>生成时间 ${esc(stamp)} · 触发方式 ${triggerType === 'scheduled' ? '每日定时巡检' : '手动一键巡检'} · 共 ${total} 台节点</p>
+  <p>生成时间 ${esc(stamp)} · 触发方式 ${triggerType === 'scheduled' ? '每日定时巡检' : '手动一键巡检'} · 共 ${total} 台节点${ignoreUnits.length ? ' · 忽略清单 ' + ignoreUnits.length + ' 项' : ''}</p>
 </div>
 <div class="summary">
   <div class="card"><div class="num">${total}</div><div class="label">巡检节点</div></div>
@@ -479,16 +502,19 @@ async function generateReport(reportId, triggerType, filename) {
   try {
     const all = await nodeService.getNodesWithoutHistory()
     const nodes = all.filter(n => n.installed && !n.discovered)
+    const ignoreUnits = (config.data().inspection && Array.isArray(config.data().inspection.ignore_units))
+      ? config.data().inspection.ignore_units
+      : []
     const results = new Array(nodes.length)
     await runPool(nodes, async (node, idx) => {
-      results[idx] = await inspectNode(node)
+      results[idx] = await inspectNode(node, ignoreUnits)
     })
 
     const okCount = results.filter(r => r.status === 'ok').length
     const warnCount = results.filter(r => r.status === 'warn').length
     const failCount = results.filter(r => r.status === 'fail').length
     const createdAt = Date.now()
-    const html = renderHtml({ results, triggerType, createdAt })
+    const html = renderHtml({ results, triggerType, createdAt, ignoreUnits })
 
     fs.mkdirSync(REPORTS_DIR, { recursive: true })
     fs.writeFileSync(path.join(REPORTS_DIR, filename), html, 'utf8')
@@ -564,12 +590,13 @@ module.exports = {
 
   async overview(ctx) {
     const cfg = config.data().inspection || { enabled: false, time: '03:00' }
+    const ignoreUnits = Array.isArray(cfg.ignore_units) ? cfg.ignore_units : []
     const reports = await reportService.list(MAX_LIST)
     ctx.body = {
       status: 0,
       message: '',
       data: {
-        schedule: { enabled: Boolean(cfg.enabled), time: cfg.time || '03:00' },
+        schedule: { enabled: Boolean(cfg.enabled), time: cfg.time || '03:00', ignore_units: ignoreUnits },
         running: runningJob ? { id: runningJob.id } : null,
         reports
       }
@@ -600,11 +627,43 @@ module.exports = {
       ctx.body = { status: 400, message: '时间超出有效范围' }
       return
     }
+    const old = config.data().inspection || {}
     const current = Object.assign({}, config.data(), {
-      inspection: { enabled, time: String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') }
+      inspection: {
+        enabled,
+        time: String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0'),
+        ignore_units: Array.isArray(old.ignore_units) ? old.ignore_units : []
+      }
     })
     await config.save(current)
     ctx.body = { status: 0, message: '', data: current.inspection }
+  },
+
+  // 保存巡检忽略服务清单（每行一个 unit，支持 * 通配符）
+  async ignore(ctx) {
+    const body = ctx.request.body || {}
+    let units = Array.isArray(body.units) ? body.units : String(body.text || '').split(/\r?\n/)
+    units = units
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+      .filter((s) => s.length <= 128)
+    units = Array.from(new Set(units)).slice(0, 200)
+
+    const old = config.data().inspection || {}
+    const current = Object.assign({}, config.data(), {
+      inspection: {
+        enabled: Boolean(old.enabled),
+        time: old.time || '03:00',
+        ignore_units: units
+      }
+    })
+    await config.save(current)
+
+    ctx.body = {
+      status: 0,
+      message: `已保存 ${units.length} 条忽略规则`,
+      data: { ignore_units: units }
+    }
   },
 
   async download(ctx) {

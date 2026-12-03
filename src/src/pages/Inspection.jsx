@@ -4,7 +4,7 @@ import TerminalModal from '../components/TerminalModal'
 import {
   ClipboardCheck, Play, Download, Eye, Trash2, RefreshCw, Clock,
   AlertCircle, CheckCircle2, Loader2, CalendarClock, FileText,
-  Terminal, Bot, Server as ServerIcon
+  Terminal, Bot, Server as ServerIcon, ShieldOff, X
 } from 'lucide-react'
 
 function formatTime(ts) {
@@ -44,6 +44,9 @@ export default function Inspection() {
   const [notice, setNotice] = useState('')
   const [nodes, setNodes] = useState([])
   const [termSession, setTermSession] = useState({ open: false, node: null, mode: 'ssh' })
+  const [ignoreOpen, setIgnoreOpen] = useState(false)
+  const [ignoreText, setIgnoreText] = useState('')
+  const [savingIgnore, setSavingIgnore] = useState(false)
   const pollRef = useRef(null)
 
   const fetchOverview = async (silent = false) => {
@@ -121,6 +124,33 @@ export default function Inspection() {
     }
   }
 
+  const openIgnore = () => {
+    const units = (overview.schedule && overview.schedule.ignore_units) || []
+    setIgnoreText(units.join('\n'))
+    setIgnoreOpen(true)
+  }
+
+  const handleSaveIgnore = async () => {
+    setSavingIgnore(true)
+    setError('')
+    setNotice('')
+    try {
+      const units = ignoreText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+      const res = await http.post('/api/inspection/ignore', { units })
+      if (res && res.status === 0) {
+        setNotice(res.message || '忽略清单已保存')
+        setIgnoreOpen(false)
+        await fetchOverview(true)
+      } else {
+        setError(res?.message || '保存忽略清单失败')
+      }
+    } catch (e) {
+      setError('保存忽略清单失败')
+    } finally {
+      setSavingIgnore(false)
+    }
+  }
+
   const fetchReportBlob = async (id) => {
     const blob = await http.get(`/api/inspection/report/${id}/download`, { responseType: 'blob' })
     return blob instanceof Blob ? blob : new Blob([blob], { type: 'text/html;charset=utf-8' })
@@ -163,6 +193,7 @@ export default function Inspection() {
 
   const reports = overview.reports || []
   const latest = reports.find(r => r.status === 'ready')
+  const ignoreUnits = (overview.schedule && overview.schedule.ignore_units) || []
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
@@ -216,9 +247,22 @@ export default function Inspection() {
       {/* 定时任务与概览 */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 bg-card border border-border rounded-xl p-5 shadow-sm space-y-4">
-          <div className="flex items-center gap-2">
-            <CalendarClock className="h-4 w-4 text-muted-foreground" />
-            <h2 className="text-sm font-semibold text-foreground">每日自动巡检</h2>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="h-4 w-4 text-muted-foreground" />
+              <h2 className="text-sm font-semibold text-foreground">每日自动巡检</h2>
+            </div>
+            <button
+              onClick={openIgnore}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-muted/40 hover:bg-muted text-[11px] font-medium text-muted-foreground hover:text-foreground transition"
+              title="配置不参与告警的服务清单"
+            >
+              <ShieldOff className="h-3.5 w-3.5" />
+              忽略服务清单
+              {ignoreUnits.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-primary/10 text-primary font-mono">{ignoreUnits.length}</span>
+              )}
+            </button>
           </div>
           <div className="flex flex-wrap items-center gap-4">
             <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
@@ -252,6 +296,12 @@ export default function Inspection() {
           <p className="text-[11px] text-muted-foreground leading-relaxed">
             巡检范围：所有已安装探针的节点。有 SSH 凭据优先走 SSH，否则通过探针心跳通道执行；报告永久保存，可随时回看或下载 HTML。
           </p>
+          {ignoreUnits.length > 0 && (
+            <p className="text-[11px] text-muted-foreground">
+              已忽略 {ignoreUnits.length} 项服务：
+              <span className="font-mono">{ignoreUnits.slice(0, 6).join('、')}{ignoreUnits.length > 6 ? ' …' : ''}</span>
+            </p>
+          )}
         </div>
 
         <div className="bg-card border border-border rounded-xl p-5 shadow-sm">
@@ -432,6 +482,58 @@ export default function Inspection() {
           </div>
         )}
       </div>
+
+      {/* 忽略服务清单弹窗 */}
+      {ignoreOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-card border border-border rounded-xl shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+              <div className="flex items-center gap-2.5">
+                <ShieldOff className="h-4 w-4 text-muted-foreground" />
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">忽略服务清单</h3>
+                  <p className="text-[11px] text-muted-foreground">这些 systemd unit 失败时不计入巡检告警</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIgnoreOpen(false)}
+                className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              <textarea
+                rows={8}
+                value={ignoreText}
+                onChange={(e) => setIgnoreText(e.target.value)}
+                placeholder={`logrotate.service\napt-daily.service\n*.mount`}
+                className="w-full px-3 py-2.5 text-xs bg-background border border-border rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-primary resize-y"
+              />
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                每行一个 systemd unit 名称，支持 <code className="font-mono text-foreground">*</code> 通配符（如 <code className="font-mono">*.mount</code>、<code className="font-mono">apt-daily*.service</code>）。
+                保存后仅对之后生成的巡检报告生效，已生成的历史报告不会改变。
+              </p>
+            </div>
+            <div className="px-5 py-3 border-t border-border flex items-center justify-end gap-2">
+              <button
+                onClick={() => setIgnoreOpen(false)}
+                className="px-4 py-2 text-xs rounded-lg border border-border text-muted-foreground hover:bg-muted transition"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleSaveIgnore}
+                disabled={savingIgnore}
+                className="flex items-center gap-1.5 px-5 py-2 bg-primary text-primary-foreground font-semibold text-xs rounded-lg hover:bg-primary/90 transition shadow-sm disabled:opacity-50"
+              >
+                {savingIgnore && <Loader2 className="h-4 w-4 animate-spin" />}
+                {savingIgnore ? '保存中...' : '保存清单'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <TerminalModal
         open={termSession.open}
