@@ -50,6 +50,7 @@ export default function Discover() {
   const [successMsg, setSuccessMsg] = useState('')
   const [agentUser, setAgentUser] = useState('')
   const [agentSudo, setAgentSudo] = useState(false)
+  const [agentIntranet, setAgentIntranet] = useState(false)
   const [claimTarget, setClaimTarget] = useState(null)
   const [claimForm, setClaimForm] = useState({
     label: '', location: '', isp: '',
@@ -65,13 +66,14 @@ export default function Discover() {
   const installCommand = (() => {
     if (!info) return '-'
     const base = info.install_url
-      ? `wget --no-check-certificate -qO- ${info.install_url} | bash`
+      ? `wget --no-check-certificate -T 30 -t 1 -qO- ${info.install_url} | bash`
       : (info.install_command || '-')
     if (!info.install_url) return base
     const args = []
     const user = agentUser.trim()
     if (user) args.push(`--user ${user}`)
     if (agentSudo) args.push('--sudo')
+    if (agentIntranet) args.push('--skip-meta')
     return args.length ? `${base} -s -- ${args.join(' ')}` : base
   })()
 
@@ -289,6 +291,15 @@ export default function Discover() {
                 placeholder="例如：debian（root 登录被禁用时填写已有 sudo 用户）"
                 className="w-full px-3 py-1.5 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
               />
+              <label className="flex items-center gap-2 text-[11px] text-muted-foreground cursor-pointer select-none pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={agentIntranet}
+                  onChange={(e) => setAgentIntranet(e.target.checked)}
+                  className="accent-primary"
+                />
+                内网模式（跳过外网 IP/归属查询，安装更快）
+              </label>
             </div>
             <label className="flex items-start gap-2 text-[11px] text-muted-foreground cursor-pointer select-none sm:pt-6">
               <input

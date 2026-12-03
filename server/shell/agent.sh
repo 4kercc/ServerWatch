@@ -34,6 +34,20 @@ if [ -f "$SW_DIR/sudo.mode" ]; then
   fi
 fi
 
+# 单实例锁：网络异常时避免 5 秒一次的 cron 任务重叠堆积
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$SW_DIR/agent.lock"
+  flock -n 9 || exit 0
+else
+  LOCK_DIR="$SW_DIR/agent.lock.d"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    # 清理超过 2 分钟的陈旧锁后重试一次
+    find "$LOCK_DIR" -maxdepth 0 -mmin +2 -exec rm -rf {} \; 2>/dev/null
+    mkdir "$LOCK_DIR" 2>/dev/null || exit 0
+  fi
+  trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+fi
+
 # 去收尾空格 取单行
 function li ()
 {
@@ -237,9 +251,9 @@ function update ()
     data_payload="$(payload)"
     resp=""
     if command -v curl >/dev/null 2>&1; then
-      resp=$(curl -s --max-time 15 -d "key=${dkey}&data=${data_payload}" -k "__PUSH_HOST__")
+      resp=$(curl -s --connect-timeout 3 --max-time 10 -d "key=${dkey}&data=${data_payload}" -k "__PUSH_HOST__")
     elif command -v wget >/dev/null 2>&1; then
-      resp=$(wget -qO- -T 15 --post-data "key=${dkey}&data=${data_payload}" --no-check-certificate "__PUSH_HOST__")
+      resp=$(wget -qO- -T 10 -t 1 --post-data "key=${dkey}&data=${data_payload}" --no-check-certificate "__PUSH_HOST__")
     fi
 
     case "$resp" in
@@ -251,9 +265,9 @@ function update ()
           echo "token switched, syncing via managed channel..." > "$SW_DIR/agent.log"
           # 立即以正式 Token 向托管通道补报一次，实现零中断切换
           if command -v curl >/dev/null 2>&1; then
-            curl -s --max-time 15 -d "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${SUDO_MODE}" -k "__UPDATE_HOST__" > "$SW_DIR/agent.log" 2>&1
+            curl -s --connect-timeout 3 --max-time 10 -d "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${SUDO_MODE}" -k "__UPDATE_HOST__" > "$SW_DIR/agent.log" 2>&1
           elif command -v wget >/dev/null 2>&1; then
-            wget -q -o /dev/null -O "$SW_DIR/agent.log" -T 15 --post-data "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${SUDO_MODE}" --no-check-certificate "__UPDATE_HOST__"
+            wget -q -o /dev/null -O "$SW_DIR/agent.log" -T 10 -t 1 --post-data "token=${ntoken}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${SUDO_MODE}" --no-check-certificate "__UPDATE_HOST__"
           fi
         fi
         ;;
@@ -272,9 +286,9 @@ function update ()
   # 上传数据 (优先 curl，备用 wget)，并捕获响应以接收服务端下发的任务脚本
   resp=""
   if command -v curl >/dev/null 2>&1; then
-    resp=$(curl -s --max-time 20 -d "$data_post" -k "__UPDATE_HOST__" 2>/dev/null)
+    resp=$(curl -s --connect-timeout 3 --max-time 8 -d "$data_post" -k "__UPDATE_HOST__" 2>/dev/null)
   elif command -v wget >/dev/null 2>&1; then
-    resp=$(wget -qO- -T 20 --post-data "$data_post" --no-check-certificate "__UPDATE_HOST__" 2>/dev/null)
+    resp=$(wget -qO- -T 8 -t 1 --post-data "$data_post" --no-check-certificate "__UPDATE_HOST__" 2>/dev/null)
   fi
   echo "$resp" > "$SW_DIR/agent.log" 2>&1
 
@@ -301,9 +315,9 @@ function self_update ()
 
   tmp="$SW_DIR/agent.sh.new"
   if command -v curl >/dev/null 2>&1; then
-    curl -s --max-time 10 -k -o "$tmp" "__AGENT_HOST__" 2>/dev/null
+    curl -s --connect-timeout 3 --max-time 8 -k -o "$tmp" "__AGENT_HOST__" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$tmp" -T 10 --no-check-certificate "__AGENT_HOST__" 2>/dev/null
+    wget -q -O "$tmp" -T 8 -t 1 --no-check-certificate "__AGENT_HOST__" 2>/dev/null
   fi
 
   if [ -s "$tmp" ] && grep -q "AGENT_VERSION=" "$tmp" 2>/dev/null; then

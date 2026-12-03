@@ -15,6 +15,7 @@ fi
 #   --sudo         开启 sudo 任务模式：服务端下发的命令/文件操作通过 sudo -n 以 root 执行
 MONITOR_USER="monitor"
 USE_SUDO=0
+SKIP_META=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --user)
@@ -27,6 +28,10 @@ while [ $# -gt 0 ]; do
       ;;
     --sudo)
       USE_SUDO=1
+      shift
+      ;;
+    --skip-meta)
+      SKIP_META=1
       shift
       ;;
     *)
@@ -42,33 +47,46 @@ function base ()
   echo "$1" | tr -d '\n' | base64 | tr -d '=' | tr -d '\n' | sed 's/\//%2F/g' | sed 's/\+/%2B/g'
 }
 
-# 4. 依赖安装与检测
+# 带超时执行命令：避免内网/离线环境下 apt/yum 等联网操作无限等待
+function run_timeout ()
+{
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+# 4. 依赖安装与检测 (全部设置短超时，内网无外网源时快速失败而不是长时间卡住)
+echo "|   [1/6] Checking dependencies (cron / curl) ..."
 if [ -n "$(command -v apt-get)" ]; then
   if [ -z "$(command -v crontab)" ]; then
-    apt-get -y update >/dev/null 2>&1
-    apt-get -y install cron >/dev/null 2>&1
+    run_timeout 60 apt-get -y -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 -o Acquire::Retries=0 update >/dev/null 2>&1
+    run_timeout 60 apt-get -y -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 -o Acquire::Retries=0 install cron >/dev/null 2>&1
   fi
   if [ -z "$(command -v curl)" ]; then
-    apt-get -y install curl >/dev/null 2>&1
+    run_timeout 60 apt-get -y -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 -o Acquire::Retries=0 install curl >/dev/null 2>&1
   fi
 elif [ -n "$(command -v yum)" ]; then
   if [ -z "$(command -v crontab)" ]; then
-    yum -y install cron vixie-cron >/dev/null 2>&1
+    run_timeout 60 yum -y --setopt=timeout=5 --setopt=retries=0 install cron vixie-cron >/dev/null 2>&1
   fi
   if [ -z "$(command -v curl)" ]; then
-    yum -y install curl >/dev/null 2>&1
+    run_timeout 60 yum -y --setopt=timeout=5 --setopt=retries=0 install curl >/dev/null 2>&1
   fi
 elif [ -n "$(command -v pacman)" ]; then
   if [ -z "$(command -v crontab)" ]; then
-    pacman -S --noconfirm cronie >/dev/null 2>&1
+    run_timeout 60 pacman -S --noconfirm cronie >/dev/null 2>&1
   fi
   if [ -z "$(command -v curl)" ]; then
-    pacman -S --noconfirm curl >/dev/null 2>&1
+    run_timeout 60 pacman -S --noconfirm curl >/dev/null 2>&1
   fi
 fi
 
 if [ -z "$(command -v crontab)" ]; then
-  echo -e "|\n|  Error: Crontab is required but not found. Please install cron.\n|"
+  echo -e "|\n|  Error: Crontab is required but not found (dependency install failed or timed out).\n|  Intranet tip: install cron/curl from a local mirror first, then rerun this script.\n|"
   exit 1
 fi
 
@@ -141,20 +159,44 @@ if [ "$USE_SUDO" = "1" ]; then
   fi
 fi
 
-# 6. 获取一次地理位置与 IP 基础元数据 (带 3 秒严格超时与多源备用解析)
+# 6. 获取一次地理位置与 IP 基础元数据
+#    内网环境可加 --skip-meta 跳过；默认也限制在 4 秒内，失败不影响安装
 meta=""
-if [ -n "$(command -v curl)" ]; then
-  meta=$(curl -s --connect-timeout 3 --max-time 5 myip.ipip.net -4 2>/dev/null)
-  if [ -z "$meta" ]; then
-    meta=$(curl -s --connect-timeout 3 --max-time 5 https://ipinfo.io/json 2>/dev/null)
+if [ "$SKIP_META" = "1" ]; then
+  echo "|   [4/6] Skipping external IP/geo lookup (--skip-meta) ..."
+else
+  echo "|   [4/6] Fetching IP/geo metadata (max 4s, skip with --skip-meta) ..."
+  if [ -n "$(command -v curl)" ]; then
+    meta=$(curl -s --connect-timeout 2 --max-time 4 myip.ipip.net -4 2>/dev/null)
+    if [ -z "$meta" ]; then
+      meta=$(curl -s --connect-timeout 2 --max-time 4 https://ipinfo.io/json 2>/dev/null)
+    fi
+  elif [ -n "$(command -v wget)" ]; then
+    meta=$(wget -qO- -T 4 -t 1 myip.ipip.net 2>/dev/null)
   fi
-elif [ -n "$(command -v wget)" ]; then
-  meta=$(wget -qO- -T 3 -t 1 myip.ipip.net 2>/dev/null)
 fi
 
-wget -O "$SW_DIR/agent.sh" --post-data="data=$(base "$meta")" --no-check-certificate __HOST__ >/dev/null 2>&1
+# 下载 agent 脚本：curl 优先、wget 兜底，均限制 30 秒内完成，避免内网路由异常时长时间卡住
+echo "|   [5/6] Downloading agent from ServerWatch server (max 30s) ..."
+AGENT_OK=0
+if command -v curl >/dev/null 2>&1; then
+  if curl -fsS --connect-timeout 5 --max-time 30 --retry 1 --retry-delay 1 -k \
+      --data-urlencode "data=$(base "$meta")" "__HOST__" -o "$SW_DIR/agent.sh" >/dev/null 2>&1; then
+    AGENT_OK=1
+  fi
+fi
+if [ "$AGENT_OK" != "1" ] && command -v wget >/dev/null 2>&1; then
+  if wget -q -O "$SW_DIR/agent.sh" -T 30 -t 1 \
+      --post-data="data=$(base "$meta")" --no-check-certificate __HOST__ >/dev/null 2>&1; then
+    AGENT_OK=1
+  fi
+fi
+if [ "$AGENT_OK" != "1" ] || [ ! -s "$SW_DIR/agent.sh" ] || ! grep -q "AGENT_VERSION" "$SW_DIR/agent.sh" 2>/dev/null; then
+  rm -f "$SW_DIR/agent.sh" 2>/dev/null
+  echo -e "|\n|  Error: failed to download agent within 30s.\n|  Please check connectivity from this host to the ServerWatch server, then rerun.\n|"
+fi
 
-if [ -f "$SW_DIR/agent.sh" ]; then
+if [ -s "$SW_DIR/agent.sh" ] && grep -q "AGENT_VERSION" "$SW_DIR/agent.sh" 2>/dev/null; then
   chmod +x "$SW_DIR/agent.sh"
   echo "__TOKEN__" > "$SW_DIR/token.log"
 

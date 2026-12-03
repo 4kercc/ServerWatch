@@ -4,7 +4,7 @@ const shortid = require('shortid')
 const _ = require('../utils/_')
 
 const getShell = (f) => {
-  return 'wget --no-check-certificate -qO- ' + f + ' | bash'
+  return 'wget --no-check-certificate -T 30 -t 1 -qO- ' + f + ' | bash'
 }
 
 // 访客模式敏感信息脱敏过滤器 (隐藏 IP 末位、掩盖进程详情、彻底抹除未安装脚本信息、隐藏底层对接 Token)
