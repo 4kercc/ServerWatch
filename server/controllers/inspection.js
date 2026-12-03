@@ -1,6 +1,7 @@
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const AdmZip = require('adm-zip')
 const config = require('../config')
 const nodeService = require('../models/node')
 const taskService = require('../models/task')
@@ -682,6 +683,52 @@ module.exports = {
     ctx.type = 'text/html; charset=utf-8'
     ctx.set('Content-Disposition', 'inline; filename="' + encodeURIComponent(report.filename) + '"')
     ctx.body = fs.createReadStream(filePath)
+  },
+
+  // 一键下载全部巡检报告（打包为 zip，附带 reports-index.txt 清单）
+  async downloadAll(ctx) {
+    const reports = await reportService.list(MAX_LIST)
+    const entries = []
+
+    for (const report of reports) {
+      if (report.status !== 'ready' || !report.filename) continue
+      const filePath = path.resolve(REPORTS_DIR, report.filename)
+      if (filePath.startsWith(REPORTS_DIR + path.sep) && fs.existsSync(filePath)) {
+        entries.push({ report, filePath })
+      }
+    }
+
+    if (!entries.length) {
+      ctx.status = 404
+      ctx.body = { status: 404, message: '暂无可下载的巡检报告' }
+      return
+    }
+
+    const zip = new AdmZip()
+    for (const entry of entries) {
+      zip.addLocalFile(entry.filePath, '', entry.report.filename)
+    }
+
+    const manifestLines = entries.map((entry) => {
+      const time = new Date(entry.report.created_at).toLocaleString('zh-CN', { hour12: false })
+      const trigger = entry.report.trigger_type === 'scheduled' ? '每日定时' : '手动触发'
+      return `${time}\t${trigger}\t${entry.report.total}\t${entry.report.filename}`
+    })
+    zip.addFile('reports-index.txt', Buffer.from(
+      '生成时间\t触发方式\t节点数\t报告文件\n' + manifestLines.join('\n'),
+      'utf8'
+    ))
+
+    const now = new Date()
+    const stamp = now.getFullYear() +
+      String(now.getMonth() + 1).padStart(2, '0') +
+      String(now.getDate()).padStart(2, '0') + '-' +
+      String(now.getHours()).padStart(2, '0') +
+      String(now.getMinutes()).padStart(2, '0')
+
+    ctx.type = 'application/zip'
+    ctx.set('Content-Disposition', 'attachment; filename="serverwatch-inspection-reports-' + stamp + '.zip"')
+    ctx.body = zip.toBuffer()
   },
 
   async remove(ctx) {

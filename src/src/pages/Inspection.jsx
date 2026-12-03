@@ -4,8 +4,11 @@ import TerminalModal from '../components/TerminalModal'
 import {
   ClipboardCheck, Play, Download, Eye, Trash2, RefreshCw, Clock,
   AlertCircle, CheckCircle2, Loader2, CalendarClock, FileText,
-  Terminal, Bot, Server as ServerIcon, ShieldOff, X
+  Terminal, Bot, Server as ServerIcon, ShieldOff, X, DownloadCloud,
+  ChevronLeft, ChevronRight
 } from 'lucide-react'
+
+const PAGE_SIZE = 100
 
 function formatTime(ts) {
   if (!ts) return '-'
@@ -47,6 +50,8 @@ export default function Inspection() {
   const [ignoreOpen, setIgnoreOpen] = useState(false)
   const [ignoreText, setIgnoreText] = useState('')
   const [savingIgnore, setSavingIgnore] = useState(false)
+  const [downloadingAll, setDownloadingAll] = useState(false)
+  const [page, setPage] = useState(1)
   const pollRef = useRef(null)
 
   const fetchOverview = async (silent = false) => {
@@ -181,6 +186,27 @@ export default function Inspection() {
     }
   }
 
+  const handleDownloadAll = async () => {
+    if (!reports.length) return
+    setDownloadingAll(true)
+    setError('')
+    try {
+      const blob = await http.get('/api/inspection/reports/download-all', { responseType: 'blob' })
+      const zipBlob = blob instanceof Blob ? blob : new Blob([blob], { type: 'application/zip' })
+      const url = URL.createObjectURL(zipBlob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `serverwatch-inspection-reports-${Date.now()}.zip`
+      a.click()
+      URL.revokeObjectURL(url)
+      setNotice(`已打包下载 ${reports.filter(r => r.status === 'ready').length} 份报告`)
+    } catch (e) {
+      setError('下载全部报告失败')
+    } finally {
+      setDownloadingAll(false)
+    }
+  }
+
   const handleRemove = async (report) => {
     if (!window.confirm(`确定删除 ${formatTime(report.created_at)} 的巡检报告？`)) return
     try {
@@ -194,6 +220,9 @@ export default function Inspection() {
   const reports = overview.reports || []
   const latest = reports.find(r => r.status === 'ready')
   const ignoreUnits = (overview.schedule && overview.schedule.ignore_units) || []
+  const totalPages = Math.max(1, Math.ceil(reports.length / PAGE_SIZE))
+  const currentPage = Math.min(page, totalPages)
+  const pageReports = reports.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
@@ -408,7 +437,18 @@ export default function Inspection() {
             <span className="text-sm font-semibold text-foreground">历史报告</span>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-mono">{reports.length}</span>
           </div>
-          <span className="text-[11px] text-muted-foreground">永久保存</span>
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] text-muted-foreground">永久保存</span>
+            <button
+              onClick={handleDownloadAll}
+              disabled={downloadingAll || reports.length === 0}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-muted text-foreground hover:bg-muted/80 text-[11px] font-medium transition disabled:opacity-50"
+              title="将全部巡检报告打包为 ZIP 下载"
+            >
+              {downloadingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <DownloadCloud className="h-3.5 w-3.5" />}
+              {downloadingAll ? '打包中...' : '下载全部'}
+            </button>
+          </div>
         </div>
 
         {loading ? (
@@ -422,6 +462,7 @@ export default function Inspection() {
             <p className="text-xs text-muted-foreground mt-1">点击「立即巡检」对所有节点执行一次全面体检</p>
           </div>
         ) : (
+          <>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -435,7 +476,7 @@ export default function Inspection() {
                 </tr>
               </thead>
               <tbody>
-                {reports.map(r => (
+                {pageReports.map(r => (
                   <tr key={r.id} className="border-b border-border/40 hover:bg-muted/30 transition">
                     <td className="px-5 py-3.5 font-mono text-xs text-foreground">{formatTime(r.created_at)}</td>
                     <td className="px-4 py-3.5 text-xs text-muted-foreground">{r.trigger_type === 'scheduled' ? '每日定时' : '手动触发'}</td>
@@ -480,6 +521,44 @@ export default function Inspection() {
               </tbody>
             </table>
           </div>
+          {reports.length > PAGE_SIZE && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-t border-border/60 bg-card">
+              <span className="text-[11px] text-muted-foreground">
+                第 <span className="font-mono text-foreground">{currentPage}</span> / {totalPages} 页 · 共 {reports.length} 份报告
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setPage(1)}
+                  disabled={currentPage <= 1}
+                  className="px-2.5 py-1 rounded-md border border-border bg-muted/40 text-[11px] text-muted-foreground hover:bg-muted transition disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  首页
+                </button>
+                <button
+                  onClick={() => setPage(currentPage - 1)}
+                  disabled={currentPage <= 1}
+                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-md border border-border bg-muted/40 text-[11px] text-muted-foreground hover:bg-muted transition disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" /> 上一页
+                </button>
+                <button
+                  onClick={() => setPage(currentPage + 1)}
+                  disabled={currentPage >= totalPages}
+                  className="flex items-center gap-0.5 px-2.5 py-1 rounded-md border border-border bg-muted/40 text-[11px] text-muted-foreground hover:bg-muted transition disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  下一页 <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  onClick={() => setPage(totalPages)}
+                  disabled={currentPage >= totalPages}
+                  className="px-2.5 py-1 rounded-md border border-border bg-muted/40 text-[11px] text-muted-foreground hover:bg-muted transition disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  末页
+                </button>
+              </div>
+            </div>
+          )}
+          </>
         )}
       </div>
 

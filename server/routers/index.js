@@ -60,6 +60,7 @@ router.post('/api/inspection/run', authorize.check, inspection.run)
 router.post('/api/inspection/schedule', authorize.check, inspection.schedule)
 router.post('/api/inspection/ignore', authorize.check, inspection.ignore)
 router.get('/api/inspection/report/:id/download', authorize.check, inspection.download)
+router.get('/api/inspection/reports/download-all', authorize.check, inspection.downloadAll)
 router.delete('/api/inspection/report/:id', authorize.check, inspection.remove)
 
 // 3.5 Web 终端 (管理员专属：SSH 交互终端 / 探针命令控制台)
