@@ -55,9 +55,6 @@ export default function SignIn() {
           <h1 className="text-2xl font-bold tracking-tight bg-gradient-to-r from-white via-zinc-200 to-zinc-400 bg-clip-text text-transparent">
             ServerWatch
           </h1>
-          <p className="text-xs text-muted-foreground">
-            企业级分布式服务器实时监控平台
-          </p>
         </div>
 
         {/* 错误提示 */}
@@ -69,7 +66,7 @@ export default function SignIn() {
         )}
 
         {/* 登录卡片 */}
-        <form onSubmit={handleSubmit} className="bg-card border border-border/80 rounded-xl p-6 shadow-xl space-y-4">
+        <form onSubmit={handleSubmit} autoComplete="off" className="bg-card border border-border/80 rounded-xl p-6 shadow-xl space-y-4">
           
           <div className="space-y-1.5">
             <label className="text-xs font-semibold text-foreground">用户名</label>
@@ -78,7 +75,7 @@ export default function SignIn() {
               <input
                 type="text"
                 required
-                placeholder="admin"
+                placeholder="请输入用户名"
                 value={form.username}
                 onChange={(e) => setForm({ ...form, username: e.target.value })}
                 className="w-full pl-9 pr-3.5 py-2 text-sm bg-background border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-primary transition"
@@ -115,10 +112,6 @@ export default function SignIn() {
           </button>
 
         </form>
-
-        <p className="text-center text-[11px] text-muted-foreground">
-          凭据保存在服务端 config.json 中
-        </p>
 
       </div>
 
