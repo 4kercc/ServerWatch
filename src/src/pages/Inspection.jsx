@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react'
 import http from '../lib/http'
+import TerminalModal from '../components/TerminalModal'
 import {
   ClipboardCheck, Play, Download, Eye, Trash2, RefreshCw, Clock,
-  AlertCircle, CheckCircle2, Loader2, CalendarClock, FileText
+  AlertCircle, CheckCircle2, Loader2, CalendarClock, FileText,
+  Terminal, Bot, Server as ServerIcon
 } from 'lucide-react'
 
 function formatTime(ts) {
@@ -40,6 +42,8 @@ export default function Inspection() {
   const [running, setRunning] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [nodes, setNodes] = useState([])
+  const [termSession, setTermSession] = useState({ open: false, node: null, mode: 'ssh' })
   const pollRef = useRef(null)
 
   const fetchOverview = async (silent = false) => {
@@ -66,6 +70,11 @@ export default function Inspection() {
 
   useEffect(() => {
     fetchOverview()
+    http.get('/api/nodes').then((res) => {
+      if (res && res.data) {
+        setNodes(res.data.filter(n => n.installed && !n.discovered))
+      }
+    }).catch(() => {})
     return () => {
       if (pollRef.current) clearInterval(pollRef.current)
     }
@@ -241,7 +250,7 @@ export default function Inspection() {
             </button>
           </div>
           <p className="text-[11px] text-muted-foreground leading-relaxed">
-            巡检范围：所有已安装探针的节点。有 SSH 凭据优先走 SSH，否则通过探针心跳通道执行；报告保留最近 30 份，可在下方在线查看或下载 HTML。
+            巡检范围：所有已安装探针的节点。有 SSH 凭据优先走 SSH，否则通过探针心跳通道执行；报告永久保存，可随时回看或下载 HTML。
           </p>
         </div>
 
@@ -283,6 +292,64 @@ export default function Inspection() {
         </div>
       </div>
 
+      {/* 节点连接 */}
+      <div className="bg-card border border-border rounded-xl shadow-sm overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-border/60">
+          <div className="flex items-center gap-2">
+            <ServerIcon className="h-4 w-4 text-muted-foreground" />
+            <span className="text-sm font-semibold text-foreground">节点连接</span>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-mono">{nodes.length}</span>
+          </div>
+          <span className="text-[11px] text-muted-foreground">SSH 交互终端 / 探针命令控制台</span>
+        </div>
+        {nodes.length === 0 ? (
+          <div className="py-10 text-center text-xs text-muted-foreground">暂无已接入节点</div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 p-4">
+            {nodes.map(n => {
+              const ver = parseInt((n.snapshot || {}).agent_version, 10) || 0
+              const hasSsh = Boolean(n.ssh_ready)
+              const hasAgent = Boolean(n.installed) && ver >= 2
+              const sudoMode = parseInt((n.snapshot || {}).agent_sudo, 10) === 1
+              return (
+                <div key={n.id} className="border border-border rounded-lg p-3 bg-muted/20">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-medium text-foreground truncate">{n.label || '未命名主机'}</span>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      <span className={`text-[10px] px-1.5 py-0.5 rounded border ${hasSsh ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20' : 'bg-muted text-muted-foreground border-border'}`}>SSH</span>
+                      <span className={`text-[10px] px-1.5 py-0.5 rounded border ${hasAgent ? 'bg-blue-500/10 text-blue-400 border-blue-500/20' : 'bg-muted text-muted-foreground border-border'}`}>
+                        {hasAgent ? (sudoMode ? 'AGENT·ROOT' : 'AGENT') : 'AGENT'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground font-mono mt-0.5 truncate">
+                    {n.ip || '-'}{hasAgent ? ` · 探针 v${ver}` : ''}
+                  </div>
+                  <div className="flex items-center gap-2 mt-2.5">
+                    <button
+                      disabled={!hasSsh}
+                      onClick={() => setTermSession({ open: true, node: n, mode: 'ssh' })}
+                      className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium transition disabled:opacity-40 disabled:cursor-not-allowed"
+                      title={hasSsh ? '打开 SSH 交互终端' : '未配置 SSH 凭据'}
+                    >
+                      <Terminal className="h-3.5 w-3.5" /> SSH 终端
+                    </button>
+                    <button
+                      disabled={!hasAgent}
+                      onClick={() => setTermSession({ open: true, node: n, mode: 'agent' })}
+                      className="flex-1 flex items-center justify-center gap-1 px-2 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium transition disabled:opacity-40 disabled:cursor-not-allowed"
+                      title={hasAgent ? '打开探针命令控制台' : '探针版本过低或未安装'}
+                    >
+                      <Bot className="h-3.5 w-3.5" /> 探针控制台
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
       {/* 报告列表 */}
       <div className="bg-card border border-border rounded-xl shadow-sm overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-border/60">
@@ -291,7 +358,7 @@ export default function Inspection() {
             <span className="text-sm font-semibold text-foreground">历史报告</span>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-mono">{reports.length}</span>
           </div>
-          <span className="text-[11px] text-muted-foreground">最多保留 30 份</span>
+          <span className="text-[11px] text-muted-foreground">永久保存</span>
         </div>
 
         {loading ? (
@@ -365,6 +432,13 @@ export default function Inspection() {
           </div>
         )}
       </div>
+
+      <TerminalModal
+        open={termSession.open}
+        node={termSession.node}
+        mode={termSession.mode}
+        onClose={() => setTermSession({ open: false, node: null, mode: 'ssh' })}
+      />
     </div>
   )
 }

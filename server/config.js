@@ -154,6 +154,13 @@ function launcher(cfg, isNew = false){
     console.log('App is running at http://' + getIpv4() + ':' + cfg.port + '/')
   }
 
+  // 挂载 WebSocket 终端通道 (SSH 交互终端 / 探针命令控制台)
+  try {
+    require('./utils/terminal').attach(handler)
+  } catch (e) {
+    console.error('[-] WebSocket 终端初始化失败:', e.message)
+  }
+
   if (isNew) {
     console.log('=====================================================')
     console.log('【安全提示】首次启动已为您随��生成管理员登录凭据与安全密钥：')

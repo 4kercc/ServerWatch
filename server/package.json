@@ -26,7 +26,8 @@
     "nodemailer": "^9.1.0",
     "shortid": "^2.2.8",
     "sql.js": "^1.14.2",
-    "ssh2": "^1.17.0"
+    "ssh2": "^1.17.0",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

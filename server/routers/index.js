@@ -5,6 +5,7 @@ const node = require('../controllers/node')
 const discover = require('../controllers/discover')
 const batch = require('../controllers/batch')
 const inspection = require('../controllers/inspection')
+const terminal = require('../utils/terminal')
 const clientService = require('../controllers/client')
 const home = require('./home')
 const client = require('./client')
@@ -57,6 +58,9 @@ router.post('/api/inspection/run', authorize.check, inspection.run)
 router.post('/api/inspection/schedule', authorize.check, inspection.schedule)
 router.get('/api/inspection/report/:id/download', authorize.check, inspection.download)
 router.delete('/api/inspection/report/:id', authorize.check, inspection.remove)
+
+// 3.5 Web 终端 (管理员专属：SSH 交互终端 / 探针命令控制台)
+router.post('/api/terminal/ticket', authorize.check, terminal.createTicket)
 
 // 4. 探针客户端路由
 router.use('/client', client.routes(), client.allowedMethods())

@@ -9,7 +9,7 @@ const { execOnNode } = require('../utils/ssh')
 
 const REPORTS_DIR = path.resolve(process.cwd(), 'reports')
 const CONCURRENCY = 6
-const KEEP_REPORTS = 30
+const MAX_LIST = 5000 // 报告永久保存，列表接口最多返回 5000 条
 const NODE_TIMEOUT_SEC = 90
 
 let runningJob = null
@@ -482,13 +482,6 @@ async function generateReport(reportId, triggerType, filename) {
       status: 'ready', total: results.length,
       okCount, warnCount, failCount, summary, error: ''
     })
-
-    // 只保留最近 30 份报告
-    const stale = await reportService.cleanupOld(KEEP_REPORTS)
-    for (const r of stale) {
-      try { fs.unlinkSync(path.join(REPORTS_DIR, r.filename)) } catch (e) {}
-      await reportService.remove(r.id)
-    }
   } catch (e) {
     await reportService.finish(reportId, {
       status: 'error', total: 0, okCount: 0, warnCount: 0, failCount: 0,
@@ -541,7 +534,7 @@ module.exports = {
 
   async overview(ctx) {
     const cfg = config.data().inspection || { enabled: false, time: '03:00' }
-    const reports = await reportService.list(KEEP_REPORTS)
+    const reports = await reportService.list(MAX_LIST)
     ctx.body = {
       status: 0,
       message: '',
