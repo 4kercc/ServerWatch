@@ -58,6 +58,9 @@ export default function Discover() {
     sync_token: true
   })
   const [claiming, setClaiming] = useState(false)
+  const [claimingAll, setClaimingAll] = useState(false)
+  const [claimAllUseIp, setClaimAllUseIp] = useState(false)
+  const [claimUseIp, setClaimUseIp] = useState(false)
   const [expanded, setExpanded] = useState({})
   const pollRef = useRef(null)
   const { copiedKey, copy } = useCopy()
@@ -160,6 +163,7 @@ export default function Discover() {
   }
 
   const openClaim = (node) => {
+    setClaimUseIp(false)
     setClaimForm({
       label: node.hostname || node.label || '',
       location: node.location || '',
@@ -183,7 +187,8 @@ export default function Discover() {
         isp: claimForm.isp,
         update_interval: parseInt(claimForm.update_interval) || 5,
         record_interval: parseInt(claimForm.record_interval) || 60,
-        sync_token: claimForm.sync_token
+        sync_token: claimForm.sync_token,
+        use_ip_as_label: claimUseIp
       })
       if (res && res.status === 0) {
         showSuccess(claimForm.sync_token
@@ -198,6 +203,31 @@ export default function Discover() {
       setError('网络异常，认领失败')
     } finally {
       setClaiming(false)
+    }
+  }
+
+  const handleClaimAll = async () => {
+    if (!nodes.length) return
+    if (!window.confirm(`确定一键认领全部 ${nodes.length} 台服务器？`)) return
+    setClaimingAll(true)
+    setError('')
+    try {
+      const res = await http.post('/api/discover/claim-all', {
+        use_ip_as_label: claimAllUseIp,
+        sync_token: true,
+        update_interval: 5,
+        record_interval: 60
+      })
+      if (res && res.status === 0) {
+        showSuccess(`${res.message || '批量认领完成'}${claimAllUseIp ? '（使用 IP 作为名称）' : ''}`)
+        fetchData()
+      } else {
+        setError(res?.message || '批量认领失败')
+      }
+    } catch (err) {
+      setError('网络异常，批量认领失败')
+    } finally {
+      setClaimingAll(false)
     }
   }
 
@@ -355,13 +385,36 @@ export default function Discover() {
             <span className="text-sm font-semibold text-foreground">已发现服务器</span>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-mono">{nodes.length}</span>
           </div>
-          <button
-            onClick={fetchData}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg border border-border bg-muted/40 hover:bg-muted text-muted-foreground hover:text-foreground transition cursor-pointer"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            刷新
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {nodes.length > 0 && (
+              <>
+                <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={claimAllUseIp}
+                    onChange={(e) => setClaimAllUseIp(e.target.checked)}
+                    className="accent-primary"
+                  />
+                  以 IP 作为名称
+                </label>
+                <button
+                  onClick={handleClaimAll}
+                  disabled={claimingAll}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 font-semibold shadow-sm transition disabled:opacity-50 cursor-pointer"
+                >
+                  {claimingAll ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <MonitorCheck className="h-3.5 w-3.5" />}
+                  {claimingAll ? '认领中...' : '一键认领全部'}
+                </button>
+              </>
+            )}
+            <button
+              onClick={fetchData}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg border border-border bg-muted/40 hover:bg-muted text-muted-foreground hover:text-foreground transition cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新
+            </button>
+          </div>
         </div>
 
         {nodes.length === 0 ? (
@@ -591,6 +644,22 @@ export default function Discover() {
                 onChange={(e) => setClaimForm({ ...claimForm, label: e.target.value })}
                 className="w-full px-3.5 py-2 text-sm bg-background border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-primary transition"
               />
+              <label className="flex items-center gap-2 text-[11px] text-muted-foreground cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={claimUseIp}
+                  onChange={(e) => {
+                    const checked = e.target.checked
+                    setClaimUseIp(checked)
+                    setClaimForm((f) => ({
+                      ...f,
+                      label: checked ? claimTarget.ip : (claimTarget.hostname || claimTarget.label || '')
+                    }))
+                  }}
+                  className="accent-primary"
+                />
+                使用 IP 作为服务名（默认使用主机名）
+              </label>
             </div>
 
             <div className="grid grid-cols-2 gap-3">

@@ -2,6 +2,36 @@ const service = require('./../models/node')
 const config = require('./../config')
 const crypto = require('crypto')
 
+function isTruthy(value) {
+  return value === true || value === 'true' || value === 1 || value === '1'
+}
+
+// 将待认领的嗅探节点转为正式节点；use_ip_as_label 时用 IP 作为节点名称
+async function claimPending(pending, form = {}) {
+  const ip = String(pending.ip || '').trim()
+  const useIp = isTruthy(form.use_ip_as_label)
+  const syncToken = isTruthy(form.sync_token)
+  const label = useIp ? ip : (form.label || pending.hostname || pending.label || ip)
+
+  await service.updateNodeById(pending.id, {
+    label,
+    ip,
+    location: form.location !== undefined ? form.location : pending.location,
+    isp: form.isp !== undefined ? form.isp : pending.isp,
+    remark: form.remark !== undefined ? form.remark : '嗅探自动发现',
+    discovered: false,
+    push_source: true,
+    sync_token: syncToken,
+    installed: true,
+    online: true,
+    update_interval: form.update_interval || pending.update_interval || 5,
+    record_interval: form.record_interval || pending.record_interval || 60,
+    record_limit: form.record_limit || pending.record_limit || 1440
+  })
+
+  return { id: pending.id, index_id: pending.index_id, ip, label, sync_token: syncToken }
+}
+
 // 嗅探节点认领保留期：超过该时长无人认领将自动清理并封禁来源 IP
 const DISCOVER_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -77,31 +107,45 @@ module.exports = {
       return
     }
 
-    const syncToken = form.sync_token === true || form.sync_token === 'true' || form.sync_token === 1 || form.sync_token === '1'
-
-    await service.updateNodeById(pending.id, {
-      label: form.label || pending.label,
-      ip: ip,
-      location: form.location !== undefined ? form.location : pending.location,
-      isp: form.isp !== undefined ? form.isp : pending.isp,
-      remark: form.remark !== undefined ? form.remark : '嗅探自动发现',
-      discovered: false,
-      push_source: true,
-      sync_token: syncToken,
-      installed: true,
-      online: true,
-      update_interval: form.update_interval || pending.update_interval || 5,
-      record_interval: form.record_interval || pending.record_interval || 60,
-      record_limit: form.record_limit || pending.record_limit || 1440
-    })
+    const syncToken = isTruthy(form.sync_token)
+    const claimed = await claimPending(pending, form)
 
     result.data = {
-      id: pending.id,
-      index_id: pending.index_id,
-      ip: ip,
+      id: claimed.id,
+      index_id: claimed.index_id,
+      ip: claimed.ip,
+      label: claimed.label,
       sync_token: syncToken
     }
     ctx.body = result
+  },
+
+  // 一键认领全部待认领服务器；默认使用主机名，勾选 use_ip_as_label 时使用 IP 作为名称
+  async claimAll(ctx) {
+    const form = ctx.request.body || {}
+    const pendingList = (await service.getDiscoveredNodes()).filter((n) => n.ip)
+    if (!pendingList.length) {
+      ctx.body = { status: 0, message: '没有待认领的服务器', data: { total: 0, claimed: 0, items: [] } }
+      return
+    }
+
+    const items = []
+    for (const pending of pendingList) {
+      try {
+        const claimForm = Object.assign({}, form)
+        if (claimForm.sync_token === undefined) claimForm.sync_token = true
+        items.push(await claimPending(pending, claimForm))
+      } catch (e) {
+        items.push({ ip: pending.ip, error: e.message || '认领失败' })
+      }
+    }
+
+    const claimed = items.filter((i) => !i.error).length
+    ctx.body = {
+      status: 0,
+      message: `已认领 ${claimed}/${pendingList.length} 台服务器`,
+      data: { total: pendingList.length, claimed, items }
+    }
   },
 
   // 忽略 (移除) 待认领的嗅探节点

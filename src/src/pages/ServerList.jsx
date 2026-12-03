@@ -23,7 +23,10 @@ import {
   List as ListIcon,
   Edit,
   Trash2,
-  Settings2
+  Settings2,
+  ArrowUpDown,
+  ChevronUp,
+  ChevronDown
 } from 'lucide-react'
 
 export default function ServerList({ onStatsUpdate }) {
@@ -31,6 +34,8 @@ export default function ServerList({ onStatsUpdate }) {
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [filterState, setFilterState] = useState('all') // all | online | offline
+  const [sortKey, setSortKey] = useState('') // label | location | ip | cpu | mem | disk | load | net
+  const [sortDir, setSortDir] = useState('asc') // asc | desc
   const [viewMode, setViewMode] = useState('grid') // grid | table
   const [isEditing, setIsEditing] = useState(false) // 列表模式下的快捷编辑模式开关
   const [isGuest, setIsGuest] = useState(false)
@@ -136,10 +141,79 @@ export default function ServerList({ onStatsUpdate }) {
       cpuUsage,
       ioUsage,
       load1,
+      load1Num: parseFloat(load1) || 0,
+      netSpeed,
       netSpeedText: `${formatByte(netSpeed)}/s`,
       uptimeText: snap.uptime ? formatTime(snap.uptime) : '00:00:00'
     }
   }
+
+  const sortIcon = (key) => {
+    if (sortKey !== key) return <ArrowUpDown className="h-3 w-3 opacity-30" />
+    return sortDir === 'asc'
+      ? <ChevronUp className="h-3 w-3 text-primary" />
+      : <ChevronDown className="h-3 w-3 text-primary" />
+  }
+
+  const toggleSort = (key) => {
+    if (sortKey === key) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    } else {
+      setSortKey(key)
+      setSortDir('asc')
+    }
+  }
+
+  const sortedNodes = useMemo(() => {
+    if (!sortKey) return filteredNodes
+    const dir = sortDir === 'asc' ? 1 : -1
+    const ipValue = (ip) => String(ip || '').split('.').reduce((acc, part) => acc * 256 + (parseInt(part, 10) || 0), 0)
+
+    return [...filteredNodes].sort((a, b) => {
+      const ma = getNodeMetrics(a)
+      const mb = getNodeMetrics(b)
+      let va
+      let vb
+      switch (sortKey) {
+        case 'label':
+          va = String(a.label || '').toLowerCase()
+          vb = String(b.label || '').toLowerCase()
+          break
+        case 'location':
+          va = String(a.location || '').toLowerCase()
+          vb = String(b.location || '').toLowerCase()
+          break
+        case 'ip':
+          va = ipValue(a.ip)
+          vb = ipValue(b.ip)
+          break
+        case 'cpu':
+          va = ma.cpuUsage
+          vb = mb.cpuUsage
+          break
+        case 'mem':
+          va = ma.ramPercent
+          vb = mb.ramPercent
+          break
+        case 'disk':
+          va = ma.diskPercent
+          vb = mb.diskPercent
+          break
+        case 'load':
+          va = ma.load1Num
+          vb = mb.load1Num
+          break
+        case 'net':
+          va = ma.netSpeed
+          vb = mb.netSpeed
+          break
+        default:
+          return 0
+      }
+      if (typeof va === 'string') return va.localeCompare(vb) * dir
+      return ((va || 0) - (vb || 0)) * dir
+    })
+  }, [filteredNodes, sortKey, sortDir])
 
   const handleDeleteQuick = async (e, node) => {
     e.stopPropagation()
@@ -258,7 +332,7 @@ export default function ServerList({ onStatsUpdate }) {
       ) : viewMode === 'grid' ? (
         /* 网格卡片视图 (带高清矢量 SVG 国旗) */
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredNodes.map((node) => {
+          {sortedNodes.map((node) => {
             const metrics = getNodeMetrics(node)
             const targetId = node.index_id || node.id
             return (
@@ -419,21 +493,29 @@ export default function ServerList({ onStatsUpdate }) {
             <table className="w-full text-sm text-left">
               <thead className="text-xs text-muted-foreground uppercase bg-muted/40 border-b border-border">
                 <tr>
-                  <th className="px-5 py-3">主机 / 归属 / IP</th>
+                  <th className="px-5 py-3">
+                    <span className="inline-flex items-center gap-1">
+                      <button onClick={() => toggleSort('label')} className="inline-flex items-center gap-0.5 hover:text-foreground transition cursor-pointer">主机{sortIcon('label')}</button>
+                      <span className="opacity-40">/</span>
+                      <button onClick={() => toggleSort('location')} className="inline-flex items-center gap-0.5 hover:text-foreground transition cursor-pointer">归属{sortIcon('location')}</button>
+                      <span className="opacity-40">/</span>
+                      <button onClick={() => toggleSort('ip')} className="inline-flex items-center gap-0.5 hover:text-foreground transition cursor-pointer">IP{sortIcon('ip')}</button>
+                    </span>
+                  </th>
                   <th className="px-5 py-3">状态</th>
                   <th className="px-5 py-3">运行时间</th>
-                  <th className="px-5 py-3">CPU 使用率</th>
-                  <th className="px-5 py-3">内存占用</th>
-                  <th className="px-5 py-3">磁盘占用</th>
-                  <th className="px-5 py-3">负载</th>
-                  <th className="px-5 py-3">实时速率</th>
+                  <th className="px-5 py-3"><button onClick={() => toggleSort('cpu')} className="inline-flex items-center gap-1 hover:text-foreground transition cursor-pointer">CPU 使用率{sortIcon('cpu')}</button></th>
+                  <th className="px-5 py-3"><button onClick={() => toggleSort('mem')} className="inline-flex items-center gap-1 hover:text-foreground transition cursor-pointer">内存占用{sortIcon('mem')}</button></th>
+                  <th className="px-5 py-3"><button onClick={() => toggleSort('disk')} className="inline-flex items-center gap-1 hover:text-foreground transition cursor-pointer">磁盘占用{sortIcon('disk')}</button></th>
+                  <th className="px-5 py-3"><button onClick={() => toggleSort('load')} className="inline-flex items-center gap-1 hover:text-foreground transition cursor-pointer">负载{sortIcon('load')}</button></th>
+                  <th className="px-5 py-3"><button onClick={() => toggleSort('net')} className="inline-flex items-center gap-1 hover:text-foreground transition cursor-pointer">实时速率{sortIcon('net')}</button></th>
                   {isEditing && (
                     <th className="px-5 py-3 text-right">操作管理</th>
                   )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/60">
-                {filteredNodes.map((node) => {
+                {sortedNodes.map((node) => {
                   const metrics = getNodeMetrics(node)
                   const targetId = node.index_id || node.id
                   return (
