@@ -56,6 +56,17 @@ function nodeKey(n) {
   return n.index_id || n.id
 }
 
+// IP 排序值：IPv4 转数字，空 IP 排最后，IPv6/域名按字符串比较
+function ipSortValue(ip) {
+  const s = String(ip || '').trim()
+  if (!s) return null
+  const parts = s.split('.')
+  if (parts.length === 4 && parts.every(p => /^\d+$/.test(p))) {
+    return parts.reduce((acc, p) => acc * 256 + (parseInt(p, 10) || 0), 0)
+  }
+  return s
+}
+
 // 节点可用通道：SSH 凭据 / 新版探针任务通道 (agent_version >= 2) / 旧版探针
 function getCapability(n) {
   const hasSsh = Boolean(n.ssh_ready)
@@ -79,6 +90,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
   const [selected, setSelected] = useState(() => new Set())
   const [search, setSearch] = useState('')
   const [locationFilter, setLocationFilter] = useState('all')
+  const [sortMode, setSortMode] = useState('ip_asc') // default | name_asc | ip_asc | ip_desc
   const [onlineOnly, setOnlineOnly] = useState(false)
 
   // 命令下发状态
@@ -144,6 +156,27 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
       return true
     })
   }, [nodes, locationFilter, onlineOnly, search])
+
+  const sortedNodes = useMemo(() => {
+    const list = [...filteredNodes]
+    if (sortMode === 'default') return list
+    if (sortMode === 'name_asc') {
+      return list.sort((a, b) => String(a.label || '').localeCompare(String(b.label || ''), 'zh-CN'))
+    }
+
+    const dir = sortMode === 'ip_desc' ? -1 : 1
+    return list.sort((a, b) => {
+      const va = ipSortValue(a.ip)
+      const vb = ipSortValue(b.ip)
+      if (va === null && vb === null) return 0
+      if (va === null) return 1
+      if (vb === null) return -1
+      if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * dir
+      if (typeof va === 'number') return -1
+      if (typeof vb === 'number') return 1
+      return String(va).localeCompare(String(vb)) * dir
+    })
+  }, [filteredNodes, sortMode])
 
   const toggle = (key) => {
     setSelected(prev => {
@@ -463,6 +496,17 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <select
+                  value={sortMode}
+                  onChange={(e) => setSortMode(e.target.value)}
+                  className="text-xs border border-border rounded-md px-2 py-1 bg-card text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                  title="服务器列表排序"
+                >
+                  <option value="ip_asc">IP 升序</option>
+                  <option value="ip_desc">IP 降序</option>
+                  <option value="name_asc">名称升序</option>
+                  <option value="default">默认顺序</option>
+                </select>
+                <select
                   value={locationFilter}
                   onChange={(e) => setLocationFilter(e.target.value)}
                   className="text-xs border border-border rounded-md px-2 py-1 bg-card text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
@@ -491,11 +535,11 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
               />
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 max-h-40 overflow-y-auto p-1.5 bg-muted/30 border border-border rounded-md">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 max-h-52 overflow-y-auto p-1.5 bg-muted/30 border border-border rounded-md">
               {filteredNodes.length === 0 && (
                 <div className="col-span-full text-center text-xs text-muted-foreground py-4">没有匹配的服务器</div>
               )}
-              {filteredNodes.map(n => {
+              {sortedNodes.map(n => {
                 const key = nodeKey(n)
                 const checked = selected.has(key)
                 const cap = getCapability(n)
@@ -507,17 +551,23 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
                     }`}
                   >
                     <input type="checkbox" checked={checked} onChange={() => toggle(key)} className="accent-primary flex-shrink-0" />
-                    <span className="truncate font-medium" title={n.label}>{n.label || '未命名主机'}</span>
-                    <span className="ml-auto font-mono text-[10px] opacity-60 flex-shrink-0">{key}</span>
-                    {cap.hasSsh && (
-                      <ShieldCheck className="h-3 w-3 text-emerald-500 flex-shrink-0" title="SSH 通道可用" />
-                    )}
-                    {cap.hasAgent && (
-                      <Bot className={`h-3 w-3 flex-shrink-0 ${cap.sudoMode ? 'text-amber-400' : 'text-blue-400'}`} title={`探针 v${cap.ver}${cap.sudoMode ? ' · sudo 任务通道（root）' : ' 任务通道'}可用`} />
-                    )}
-                    {!cap.hasSsh && !cap.hasAgent && (
-                      <ShieldAlert className={`h-3 w-3 flex-shrink-0 ${cap.legacyAgent ? 'text-amber-500' : 'text-red-400'}`} title={cap.legacyAgent ? '探针版本过低，请重新执行一键安装命令升级' : '无可用通道（未配置 SSH 且未安装探针）'} />
-                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium" title={n.label}>{n.label || '未命名主机'}</div>
+                      <div className="truncate font-mono text-[10px] opacity-60" title={n.ip || '未上报 IP'}>
+                        {n.ip || '未上报 IP'} <span className="opacity-60">· #{key}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      {cap.hasSsh && (
+                        <ShieldCheck className="h-3 w-3 text-emerald-500" title="SSH 通道可用" />
+                      )}
+                      {cap.hasAgent && (
+                        <Bot className={`h-3 w-3 ${cap.sudoMode ? 'text-amber-400' : 'text-blue-400'}`} title={`探针 v${cap.ver}${cap.sudoMode ? ' · sudo 任务通道（root）' : ' 任务通道'}可用`} />
+                      )}
+                      {!cap.hasSsh && !cap.hasAgent && (
+                        <ShieldAlert className={`h-3 w-3 ${cap.legacyAgent ? 'text-amber-500' : 'text-red-400'}`} title={cap.legacyAgent ? '探针版本过低，请重新执行一键安装命令升级' : '无可用通道（未配置 SSH 且未安装探针）'} />
+                      )}
+                    </div>
                   </label>
                 )
               })}
