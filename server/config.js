@@ -31,7 +31,10 @@ var cfg = {
     "time": "04:00",
     "binary_path": "",
     "default_ports": "80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888",
-    "targets": []
+    "targets": [],
+    "host_scan": true,
+    "host_binary_amd64": "",
+    "host_binary_arm64": ""
   },
   "mcp_key": generateRandomString(32),
   "alert": {
@@ -125,7 +128,10 @@ function init(instance){
           time: '04:00',
           binary_path: '',
           default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888',
-          targets: []
+          targets: [],
+          host_scan: true,
+          host_binary_amd64: '',
+          host_binary_arm64: ''
         }
       } else {
         cfg.vulnscan = Object.assign({
@@ -133,7 +139,10 @@ function init(instance){
           time: '04:00',
           binary_path: '',
           default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888',
-          targets: []
+          targets: [],
+          host_scan: true,
+          host_binary_amd64: '',
+          host_binary_arm64: ''
         }, cfg.vulnscan)
         if (!Array.isArray(cfg.vulnscan.targets)) cfg.vulnscan.targets = []
       }

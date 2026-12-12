@@ -1,16 +1,27 @@
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const zlib = require('zlib')
 const { spawn } = require('child_process')
 const AdmZip = require('adm-zip')
 const config = require('../config')
 const nodeService = require('../models/node')
+const taskService = require('../models/task')
 const vulnService = require('../models/vuln')
+const { execOnNode, uploadToNode } = require('../utils/ssh')
 
 const VULN_DIR = path.resolve(process.cwd(), 'vuln_reports')
+const TASK_FILE_DIR = path.resolve(process.cwd(), 'task_files')
 const MAX_LIST = 5000
 const MAX_TARGETS = 256
 const MAX_SCAN_MS = 60 * 60 * 1000
+
+// 节点端主机软件漏洞检测：在目标机本机执行 sbscan --host-scan
+const HOST_SCAN_DIR = '/tmp/.serverwatch'
+const HOST_SCAN_BIN = HOST_SCAN_DIR + '/sbscan'
+const HOST_SCAN_TIMEOUT_SEC = 240
+const HOST_SCAN_CONCURRENCY = 6
+const HOST_SCAN_TOTAL_MS = 15 * 60 * 1000
 
 let runningJob = null
 
@@ -79,6 +90,386 @@ function normalizePorts(value) {
     throw new Error('端口格式无效：支持 auto / ss / all / 8080,9000-9100')
   }
   return ports
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function existingBinary(file) {
+  if (!file) return ''
+  try {
+    const st = fs.statSync(file)
+    if (st.isFile() && st.size > 1024 * 1024) return path.resolve(file)
+  } catch (e) {}
+  return ''
+}
+
+// 节点端 sbscan 按架构解析：优先配置路径，其次常见文件名/位置
+function resolveHostBinary(arch) {
+  const cfg = config.data().vulnscan || {}
+  const candidates = []
+  if (arch === 'arm64') {
+    if (cfg.host_binary_arm64) candidates.push(cfg.host_binary_arm64)
+    candidates.push(
+      path.resolve(process.cwd(), 'sbscan_linux_arm64'),
+      '/root/sbscan_arm64',
+      '/opt/sbscan/sbscan_linux_arm64'
+    )
+    if (process.arch === 'arm64') {
+      if (cfg.binary_path) candidates.push(cfg.binary_path)
+      candidates.push(path.resolve(process.cwd(), 'sbscan'), '/root/sbscan', '/usr/local/bin/sbscan')
+    }
+  } else {
+    if (cfg.host_binary_amd64) candidates.push(cfg.host_binary_amd64)
+    candidates.push(
+      path.resolve(process.cwd(), 'sbscan_linux_amd64'),
+      '/root/sbscan_amd64',
+      '/opt/sbscan/sbscan_linux_amd64'
+    )
+    if (process.arch === 'x64') {
+      if (cfg.binary_path) candidates.push(cfg.binary_path)
+      candidates.push(path.resolve(process.cwd(), 'sbscan'), '/root/sbscan', '/usr/local/bin/sbscan')
+    }
+  }
+  for (const candidate of candidates) {
+    const found = existingBinary(candidate)
+    if (found) return found
+  }
+  return ''
+}
+
+function parseArch(output) {
+  const text = String(output || '').toLowerCase()
+  if (/aarch64|arm64/.test(text)) return 'arm64'
+  if (/x86_64|amd64/.test(text)) return 'amd64'
+  return ''
+}
+
+function targetHostOnly(target) {
+  let s = String(target || '').trim()
+  if (!s) return ''
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+  s = s.split('/')[0]
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']')
+    return end > 0 ? s.slice(1, end) : s
+  }
+  const firstColon = s.indexOf(':')
+  if (firstColon > 0 && firstColon === s.lastIndexOf(':')) return s.slice(0, firstColon)
+  return s
+}
+
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').split('.')
+  if (parts.length !== 4) return null
+  let value = 0
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null
+    const n = parseInt(part, 10)
+    if (n > 255) return null
+    value = value * 256 + n
+  }
+  return value >>> 0
+}
+
+function targetMatchesIp(target, ip) {
+  const text = String(target || '').trim()
+  const address = String(ip || '').trim()
+  if (!text || !address) return false
+
+  if (text.includes('/')) {
+    const [base, bitsText] = text.split('/')
+    const bits = parseInt(bitsText, 10)
+    const baseInt = ipv4ToInt(base)
+    const ipInt = ipv4ToInt(address)
+    if (baseInt == null || ipInt == null || !(bits >= 0 && bits <= 32)) return false
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0
+    return (baseInt & mask) === (ipInt & mask)
+  }
+
+  const range = /^(\d+\.\d+\.\d+\.\d+)\s*-\s*(\d+\.\d+\.\d+\.\d+)$/.exec(text)
+  if (range) {
+    const start = ipv4ToInt(range[1])
+    const end = ipv4ToInt(range[2])
+    const value = ipv4ToInt(address)
+    if (start == null || end == null || value == null) return false
+    return value >= Math.min(start, end) && value <= Math.max(start, end)
+  }
+
+  return targetHostOnly(text).toLowerCase() === address.toLowerCase()
+}
+
+function decodeHostScanOutput(output) {
+  const text = String(output || '').trim()
+  if (!text) throw new Error('节点未返回主机扫描数据')
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  const last = lines[lines.length - 1] || ''
+  const b64 = last.replace(/[^A-Za-z0-9+/=]/g, '')
+  if (!b64) throw new Error('节点返回的主机扫描数据不是有效 Base64')
+  const raw = Buffer.from(b64, 'base64')
+  let data = raw
+  try {
+    data = zlib.gunzipSync(raw)
+  } catch (e) {}
+  return JSON.parse(data.toString('utf8'))
+}
+
+function flattenHostFindings(report, label, hostIp) {
+  const findings = []
+  const seen = new Set()
+  const hostName = label || hostIp || report.hostname || '未知主机'
+  for (const f of (report && report.findings) || []) {
+    const key = [f.rule_id, f.matched_name, f.matched_version, f.vuln_name].join('|')
+    if (seen.has(key)) continue
+    seen.add(key)
+    const evidence = [
+      f.evidence,
+      f.constraint ? '约束: ' + f.constraint : '',
+      f.affected_versions ? '影响版本: ' + f.affected_versions : '',
+      f.matched_version ? '命中版本: ' + f.matched_version : '',
+      f.source ? '来源: ' + f.source : ''
+    ].filter(Boolean).join('\n')
+    findings.push({
+      host: hostName,
+      ip: hostIp || '',
+      port: 'host',
+      url: f.advisory_no || f.rule_id || '',
+      category: '主机软件',
+      item: f.product || f.matched_name || '',
+      title: f.vuln_name || f.advisory_title || f.product || '主机软件漏洞',
+      severity: String(f.severity || 'info').toLowerCase(),
+      confidence: f.confidence || '',
+      status: 0,
+      evidence,
+      remediation: f.fix_hint || '',
+      cve: Array.isArray(f.cve) ? f.cve.join(', ') : (f.cve || ''),
+      rule_id: f.rule_id || '',
+      advisory: f.advisory_no || '',
+      matched_version: f.matched_version || ''
+    })
+  }
+  return findings
+}
+
+function aggregateHostSummary(hostScans, hostFindings) {
+  const result = { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
+  let summarized = false
+  for (const entry of hostScans || []) {
+    if (entry.status !== 'ok' || !entry.report || !entry.report.summary) continue
+    summarized = true
+    for (const key of Object.keys(result)) {
+      result[key] += parseInt(entry.report.summary[key], 10) || 0
+    }
+  }
+  if (!summarized) {
+    for (const f of hostFindings || []) {
+      if (result[f.severity] !== undefined) result[f.severity]++
+    }
+  }
+  return result
+}
+
+async function waitForTask(taskId, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const task = await taskService.getTask(taskId)
+    if (task && ['success', 'error', 'timeout', 'cancelled'].includes(task.status)) return task
+    await sleep(1000)
+  }
+  return { status: 'timeout', output: '', error: '节点任务等待超时' }
+}
+
+async function agentExec(node, command, timeoutSec) {
+  const batchId = 'hostscan_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex')
+  const taskId = await taskService.createTask({
+    batchId,
+    nodeId: node.id,
+    type: 'exec',
+    payload: { command, timeout: timeoutSec }
+  })
+  if (!taskId) return { status: 'error', output: '', error: '任务入队失败' }
+  return waitForTask(taskId, (timeoutSec + 180) * 1000)
+}
+
+async function agentUpload(node, localPath) {
+  const token = crypto.randomBytes(16).toString('hex')
+  const targetPath = path.join(TASK_FILE_DIR, token + '.bin')
+  fs.mkdirSync(TASK_FILE_DIR, { recursive: true })
+  fs.copyFileSync(localPath, targetPath)
+  const size = fs.statSync(targetPath).size
+  const batchId = 'hostscan_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex')
+  await taskService.createFile({ token, filename: 'sbscan', filePath: targetPath, size, batchId })
+  const taskId = await taskService.createTask({
+    batchId,
+    nodeId: node.id,
+    type: 'upload',
+    payload: {
+      filename: 'sbscan',
+      remoteDir: HOST_SCAN_DIR,
+      mode: 0o755,
+      size,
+      fileToken: token
+    }
+  })
+  if (!taskId) {
+    await taskService.removeFile(token)
+    return { status: 'error', output: '', error: '任务入队失败' }
+  }
+  const result = await waitForTask(taskId, 5 * 60 * 1000)
+  if (result.status === 'success') await taskService.removeFile(token)
+  return result
+}
+
+async function runNodeHostScan(node, reportId) {
+  const label = node.label || node.hostname || node.ip || ('节点 ' + node.id)
+  const entry = { host: node.ip || '', label, status: 'error', transport: '', error: '', report: null }
+  const hasSsh = Boolean(node.ssh_password || node.ssh_key)
+  const agentVersion = parseInt((node.snapshot || {}).agent_version, 10) || 0
+
+  if (!hasSsh && agentVersion < 2) {
+    entry.status = 'skipped'
+    entry.error = '未配置 SSH 凭据，且探针版本低于 v2，无法在节点本机执行扫描'
+    return entry
+  }
+
+  const transport = hasSsh ? 'ssh' : 'agent'
+  entry.transport = transport
+  const probeCmd = `if [ -x ${HOST_SCAN_BIN} ] && ${HOST_SCAN_BIN} --version >/dev/null 2>&1; then echo __SW_SBSCAN_READY__; else uname -m; fi`
+
+  let probe
+  if (transport === 'ssh') probe = await execOnNode(node, probeCmd, 25).promise
+  else probe = await agentExec(node, probeCmd, 25)
+
+  if (probe.status !== 'success') {
+    entry.error = '节点探测失败: ' + (probe.error || probe.output || probe.status)
+    return entry
+  }
+
+  const probeOutput = String(probe.output || '')
+  if (!probeOutput.includes('__SW_SBSCAN_READY__')) {
+    const arch = parseArch(probeOutput)
+    if (!arch) {
+      entry.status = 'skipped'
+      entry.error = '无法识别节点架构: ' + probeOutput.slice(0, 120)
+      return entry
+    }
+    const binary = resolveHostBinary(arch)
+    if (!binary) {
+      entry.status = 'skipped'
+      entry.error = `面板未找到 ${arch} 版 sbscan，无法下发到该节点`
+      return entry
+    }
+    let upload
+    if (transport === 'ssh') {
+      upload = await uploadToNode(node, {
+        localPath: binary,
+        remoteDir: HOST_SCAN_DIR,
+        filename: 'sbscan',
+        mode: 0o755
+      }, 240).promise
+    } else {
+      upload = await agentUpload(node, binary)
+    }
+    if (upload.status !== 'success') {
+      entry.error = '下发节点扫描器失败: ' + (upload.error || upload.output || upload.status)
+      return entry
+    }
+  }
+
+  const safeId = String(node.id).replace(/[^a-zA-Z0-9_-]/g, '')
+  const remoteJson = `${HOST_SCAN_DIR}/hostscan-${reportId}-${safeId}.json`
+  const cmd = [
+    `mkdir -p ${HOST_SCAN_DIR} 2>/dev/null || true`,
+    `${HOST_SCAN_BIN} --host-scan --silent --no-color -o ${remoteJson} >/dev/null 2>&1 || { echo __SW_HOSTSCAN_FAIL__; rm -f ${remoteJson}; exit 1; }`,
+    `if command -v gzip >/dev/null 2>&1; then gzip -c ${remoteJson} | base64 | tr -d '\\n'; else base64 ${remoteJson} | tr -d '\\n'; fi`,
+    `rm -f ${remoteJson}`
+  ].join('\n')
+
+  let scan
+  if (transport === 'ssh') scan = await execOnNode(node, cmd, HOST_SCAN_TIMEOUT_SEC + 30).promise
+  else scan = await agentExec(node, cmd, HOST_SCAN_TIMEOUT_SEC)
+
+  if (scan.status !== 'success' || String(scan.output || '').includes('__SW_HOSTSCAN_FAIL__')) {
+    entry.error = '主机扫描失败: ' + (scan.error || (scan.output || '').slice(0, 160) || scan.status)
+    return entry
+  }
+
+  try {
+    entry.report = decodeHostScanOutput(scan.output)
+    entry.status = 'ok'
+  } catch (e) {
+    entry.error = '主机扫描结果解析失败: ' + e.message
+  }
+  return entry
+}
+
+async function mapLimit(items, limit, fn) {
+  let index = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const current = index++
+      if (current >= items.length) return
+      await fn(items[current], current)
+    }
+  })
+  await Promise.all(workers)
+}
+
+async function collectHostScans(reportId, targets, nodes, options) {
+  if (!options.hostScan) return { enabled: false, entries: [], findings: [], matched: 0, candidates: 0 }
+
+  const matched = []
+  const seen = new Set()
+  for (const node of nodes || []) {
+    const ip = String(node.ip || '').trim()
+    if (!ip || seen.has(ip)) continue
+    if (!(targets || []).some((target) => targetMatchesIp(target, ip))) continue
+    seen.add(ip)
+    matched.push(node)
+  }
+
+  const candidates = []
+  const entries = []
+  for (const node of matched) {
+    const hasSsh = Boolean(node.ssh_password || node.ssh_key)
+    const agentVersion = parseInt((node.snapshot || {}).agent_version, 10) || 0
+    if (!hasSsh && agentVersion < 2) {
+      entries.push({
+        host: node.ip || '',
+        label: node.label || node.hostname || node.ip || ('节点 ' + node.id),
+        status: 'skipped',
+        transport: '',
+        error: '未配置 SSH 凭据，且探针版本低于 v2',
+        report: null
+      })
+    } else {
+      candidates.push(node)
+    }
+  }
+
+  const deadline = Date.now() + HOST_SCAN_TOTAL_MS
+  await mapLimit(candidates, HOST_SCAN_CONCURRENCY, async (node) => {
+    if (Date.now() > deadline) {
+      entries.push({
+        host: node.ip || '',
+        label: node.label || node.hostname || node.ip || ('节点 ' + node.id),
+        status: 'skipped',
+        transport: '',
+        error: '主机扫描总时长超过限制，已跳过',
+        report: null
+      })
+      return
+    }
+    entries.push(await runNodeHostScan(node, reportId))
+  })
+
+  entries.sort((a, b) => String(a.host).localeCompare(String(b.host)))
+  const findings = []
+  for (const entry of entries) {
+    if (entry.status === 'ok' && entry.report) {
+      findings.push(...flattenHostFindings(entry.report, entry.label, entry.host))
+    }
+  }
+  return { enabled: true, entries, findings, matched: matched.length, candidates: candidates.length }
 }
 
 function runScanner(bin, args, timeoutMs) {
@@ -165,16 +556,21 @@ function flattenFindings(report) {
   return findings
 }
 
-function renderHtml({ report, findings, options, triggerType, createdAt, scannerPath }) {
+function renderHtml({ report, findings, hostScans = [], hostFindings = [], options, triggerType, createdAt, scannerPath }) {
   const summary = report.summary || {}
+  const hostSummary = aggregateHostSummary(hostScans, hostFindings)
   const date = new Date(createdAt)
   const stamp = date.toLocaleString('zh-CN', { hour12: false })
-  const critical = summary.critical || 0
-  const high = summary.high || 0
-  const medium = summary.medium || 0
-  const low = summary.low || 0
-  const info = summary.info || 0
-  const totalFindings = summary.total_findings || findings.length
+  const critical = (summary.critical || 0) + hostSummary.critical
+  const high = (summary.high || 0) + hostSummary.high
+  const medium = (summary.medium || 0) + hostSummary.medium
+  const low = (summary.low || 0) + hostSummary.low
+  const info = (summary.info || 0) + hostSummary.info
+  const totalFindings = findings.length + hostFindings.length
+  const hostOkCount = (hostScans || []).filter((s) => s.status === 'ok').length
+  const hostFailedCount = (hostScans || []).filter((s) => s.status && s.status !== 'ok' && s.status !== 'skipped').length
+  const hostSkippedCount = (hostScans || []).filter((s) => s.status === 'skipped').length
+  const hostRuleCount = (hostScans.find((s) => s.status === 'ok' && s.report && s.report.rule_count)?.report.rule_count) || 0
 
   const hostRows = (report.hosts || []).map((host) => {
     const services = host.services || []
@@ -190,6 +586,38 @@ function renderHtml({ report, findings, options, triggerType, createdAt, scanner
       <td>${esc(f.category)} / ${esc(f.item)}</td>
       <td><div class="find-title">${esc(f.title)}</div><div class="mono url">${esc(f.url)}</div></td>
       <td><div class="evidence">${esc(f.evidence)}</div>${f.cve ? `<div class="mono cve">${esc(f.cve)}</div>` : ''}</td>
+      <td class="remediation">${esc(f.remediation || '-')}</td>
+    </tr>`).join('')
+
+  const hostScanRows = (hostScans || []).map((entry) => {
+    if (entry.status === 'ok') {
+      const hs = entry.report || {}
+      const sm = hs.summary || {}
+      return `<tr>
+        <td class="mono">${esc(entry.host)}</td>
+        <td>${esc(entry.label || '-')}</td>
+        <td>${esc(hs.os || '-')}</td>
+        <td>${hs.inventory_count || 0}</td>
+        <td>${hs.rule_count || 0}</td>
+        <td class="mono">${sm.critical || 0} / ${sm.high || 0} / ${sm.medium || 0} / ${sm.low || 0} / ${sm.info || 0}</td>
+        <td><span class="badge sev-info">${esc(entry.transport || 'ok')}</span></td>
+      </tr>`
+    }
+    return `<tr>
+      <td class="mono">${esc(entry.host || '-')}</td>
+      <td>${esc(entry.label || '-')}</td>
+      <td colspan="4" class="muted">${esc(entry.error || entry.status || '未执行')}</td>
+      <td><span class="badge sev-medium">${entry.status === 'skipped' ? '跳过' : '失败'}</span></td>
+    </tr>`
+  }).join('')
+
+  const hostFindingRows = (hostFindings || []).map((f) => `
+    <tr>
+      <td>${severityBadge(f.severity)}</td>
+      <td class="mono">${esc(f.host)}${f.ip && f.host !== f.ip ? `<br/><span class="muted small">${esc(f.ip)}</span>` : ''}</td>
+      <td>${esc(f.item || '-')}<br/><span class="muted small mono">${esc(f.matched_version || '')}</span></td>
+      <td><div class="find-title">${esc(f.title)}</div>${f.advisory ? `<div class="mono url">${esc(f.advisory)}</div>` : ''}</td>
+      <td><div class="evidence">${esc(f.evidence || '-')}</div>${f.cve ? `<div class="mono cve">${esc(f.cve)}</div>` : ''}</td>
       <td class="remediation">${esc(f.remediation || '-')}</td>
     </tr>`).join('')
 
@@ -251,15 +679,24 @@ ${totalFindings === 0 ? '<div class="ok-banner">未发现高置信度的 Swagger
   <table><thead><tr><th>主机</th><th>开放端口</th><th>HTTP 服务</th><th>发现数</th></tr></thead><tbody>${hostRows || '<tr><td colspan="4" class="muted">无</td></tr>'}</tbody></table>
 </div>
 <div class="section">
-  <h3>漏洞明细 <span class="muted small">（${totalFindings} 条，已按严重级别排序；受保护端点 ${summary.protected_endpoints || 0} 个未计入）</span></h3>
+  <h3>网络 / Web 漏洞明细 <span class="muted small">（${findings.length} 条，已按严重级别排序；受保护端点 ${summary.protected_endpoints || 0} 个未计入）</span></h3>
   <table><thead><tr><th style="width:70px">级别</th><th style="width:130px">主机/端口</th><th style="width:150px">类别/项</th><th>标题 / URL</th><th>证据</th><th>修复建议</th></tr></thead>
   <tbody>${findingRows || '<tr><td colspan="6" class="muted">无</td></tr>'}</tbody></table>
 </div>
 <div class="section">
+  <h3>主机软件漏洞 <span class="muted small">（节点本机 sbscan --host-scan，规则 ${hostRuleCount} 条；成功 ${hostOkCount} 台 / 失败 ${hostFailedCount} 台 / 跳过 ${hostSkippedCount} 台）</span></h3>
+  <table><thead><tr><th>主机 IP</th><th>节点名</th><th>系统</th><th>软件项</th><th>规则数</th><th>严重 / 高危 / 中危 / 低危 / 信息</th><th>状态</th></tr></thead>
+  <tbody>${hostScanRows || '<tr><td colspan="7" class="muted">未执行主机软件扫描（可在扫描设置中开启，或目标未匹配到可执行节点）</td></tr>'}</tbody></table>
+  <h3 style="margin-top:20px">主机软件漏洞明细 <span class="muted small">（${hostFindings.length} 条）</span></h3>
+  <table><thead><tr><th style="width:70px">级别</th><th style="width:150px">主机</th><th style="width:160px">产品 / 命中版本</th><th>漏洞</th><th>证据 / 影响版本</th><th>修复建议</th></tr></thead>
+  <tbody>${hostFindingRows || '<tr><td colspan="6" class="muted">无（或未执行主机软件扫描）</td></tr>'}</tbody></table>
+</div>
+<div class="section">
   <h3>扫描信息</h3>
   <div class="muted small">扫描器路径: <span class="mono">${esc(scannerPath)}</span> · HTTP 服务 ${summary.http_services || 0} · Spring Boot 服务 ${summary.spring_boot_services || 0} · 信息级 ${info} 条
+  <br/>主机软件漏洞检测: ${options.hostScan ? '已启用' : '未启用'} · 节点扫描 ${hostScans.length} 台（成功 ${hostOkCount} / 失败 ${hostFailedCount} / 跳过 ${hostSkippedCount}）· 主机软件发现 ${hostFindings.length} 条
   ${report.firewall ? '<br/>防火墙: ' + esc(report.firewall.line || '') : ''}
-  ${report.host_scan ? '<br/>主机软件扫描: 已启用' : ''}</div>
+  ${report.host_scan ? '<br/>面板本机主机软件扫描: 已启用' : ''}</div>
 </div>
 <div class="foot">由 ServerWatch + sbscan 自动生成 · ${esc(stamp)}</div>
 </div></body></html>`
@@ -281,6 +718,7 @@ async function generateReport(reportId, filename, options) {
     if (options.prefix) args.push('--prefix', String(options.prefix))
     if (options.hostHeader) args.push('--host-header', String(options.hostHeader))
     if (options.noDiscover) args.push('--no-discover')
+    if (!options.hostScan) args.push('--no-host-scan')
 
     const targetCount = options.targets.length
     const timeoutMs = Math.min(MAX_SCAN_MS, Math.max(5 * 60 * 1000, targetCount * 2 * 60 * 1000))
@@ -300,10 +738,50 @@ async function generateReport(reportId, filename, options) {
 
     const findings = flattenFindings(raw)
     const summary = raw.summary || {}
+    const hostScans = []
+    const hostFindings = []
+
+    // 面板本机目标：sbscan 会自动附带 host_scan，直接并入报告
+    if (raw.host_scan) {
+      const localTarget = (options.targets || []).find((t) => /^(127\.0\.0\.1|localhost|::1)$/i.test(targetHostOnly(t)))
+      const localIp = localTarget ? targetHostOnly(localTarget) : '127.0.0.1'
+      hostScans.push({
+        host: localIp,
+        label: raw.host_scan.hostname || '本机',
+        status: 'ok',
+        transport: 'local',
+        error: '',
+        report: raw.host_scan
+      })
+      hostFindings.push(...flattenHostFindings(raw.host_scan, raw.host_scan.hostname || '本机', localIp))
+    }
+
+    // 其余目标：在匹配到的节点本机执行 sbscan --host-scan
+    const remoteHost = await collectHostScans(reportId, options.targets, options.nodes || [], options)
+    if (remoteHost.enabled) {
+      hostScans.push(...remoteHost.entries)
+      hostFindings.push(...remoteHost.findings)
+    }
+
+    const hostSummary = aggregateHostSummary(hostScans, hostFindings)
+    const combined = {
+      critical: (summary.critical || 0) + hostSummary.critical,
+      high: (summary.high || 0) + hostSummary.high,
+      medium: (summary.medium || 0) + hostSummary.medium,
+      low: (summary.low || 0) + hostSummary.low,
+      info: (summary.info || 0) + hostSummary.info
+    }
+    const hostOkCount = hostScans.filter((s) => s.status === 'ok').length
+    const hostFailedCount = hostScans.filter((s) => s.status && s.status !== 'ok' && s.status !== 'skipped').length
+    const hostSkippedCount = hostScans.filter((s) => s.status === 'skipped').length
+    const hostRuleCount = (hostScans.find((s) => s.status === 'ok' && s.report && s.report.rule_count) || {}).report?.rule_count || 0
+
     const createdAt = Date.now()
     const html = renderHtml({
       report: raw,
       findings,
+      hostScans,
+      hostFindings,
       options,
       triggerType: options.triggerType,
       createdAt,
@@ -323,22 +801,39 @@ async function generateReport(reportId, filename, options) {
       http_services: summary.http_services || 0,
       spring_boot_services: summary.spring_boot_services || 0,
       protected_endpoints: summary.protected_endpoints || 0,
-      critical: summary.critical || 0,
-      high: summary.high || 0,
-      medium: summary.medium || 0,
-      low: summary.low || 0,
-      info: summary.info || 0,
-      total_findings: summary.total_findings || findings.length
+      critical: combined.critical,
+      high: combined.high,
+      medium: combined.medium,
+      low: combined.low,
+      info: combined.info,
+      network_findings: findings.length,
+      host_findings: hostFindings.length,
+      total_findings: findings.length + hostFindings.length,
+      host_scan: {
+        enabled: Boolean(options.hostScan),
+        nodes: hostScans.length,
+        ok: hostOkCount,
+        failed: hostFailedCount,
+        skipped: hostSkippedCount,
+        matched: remoteHost.matched || 0,
+        candidates: remoteHost.candidates || 0,
+        rules: hostRuleCount,
+        critical: hostSummary.critical,
+        high: hostSummary.high,
+        medium: hostSummary.medium,
+        low: hostSummary.low,
+        info: hostSummary.info
+      }
     }
 
     await vulnService.finish(reportId, {
       status: 'ready',
       totalHosts: summary.hosts_scanned || 0,
-      critical: summary.critical || 0,
-      high: summary.high || 0,
-      medium: summary.medium || 0,
-      low: summary.low || 0,
-      info: summary.info || 0,
+      critical: combined.critical,
+      high: combined.high,
+      medium: combined.medium,
+      low: combined.low,
+      info: combined.info,
       summary: smallSummary,
       error: ''
     })
@@ -363,12 +858,16 @@ async function startJob(triggerType, options = {}) {
     throw new Error('未找到 sbscan 扫描器：请将 sbscan 二进制放到服务器（如 /root/sbscan）并在漏洞扫描页填写路径')
   }
 
-  const nodes = (await nodeService.getNodesWithoutHistory()).filter((n) => n.installed)
+  const allNodes = await nodeService.getNodesWithoutHistory()
+  const nodes = allNodes.filter((n) => n.installed)
   const targets = normalizeTargets(options.targets, nodes)
   if (!targets.length) {
     throw new Error('没有可扫描的目标：请填写 IP/网段，或先接入至少一个节点')
   }
   const ports = normalizePorts(options.ports || cfg.default_ports)
+  const hostScan = options.host_scan === undefined
+    ? cfg.host_scan !== false
+    : (options.host_scan === true || options.host_scan === 'true' || options.host_scan === 1 || options.host_scan === '1')
 
   const now = new Date()
   const stamp = now.getFullYear() +
@@ -394,6 +893,8 @@ async function startJob(triggerType, options = {}) {
     prefix: options.prefix,
     hostHeader: options.host_header || options.hostHeader,
     noDiscover: Boolean(options.no_discover || options.noDiscover),
+    hostScan,
+    nodes: allNodes,
     triggerType
   }).catch(() => {}).finally(() => { runningJob = null })
 
@@ -429,6 +930,9 @@ function publicSettings() {
     binary_path: cfg.binary_path || '',
     default_ports: cfg.default_ports || DEFAULT_PORTS,
     targets: Array.isArray(cfg.targets) ? cfg.targets : [],
+    host_scan: cfg.host_scan !== false,
+    host_binary_amd64: cfg.host_binary_amd64 || '',
+    host_binary_arm64: cfg.host_binary_arm64 || '',
     resolved_binary: resolved,
     binary_found: Boolean(resolved)
   }
@@ -476,7 +980,8 @@ module.exports = {
         only: body.only,
         prefix: body.prefix,
         host_header: body.host_header,
-        no_discover: body.no_discover
+        no_discover: body.no_discover,
+        host_scan: body.host_scan
       })
       ctx.body = { status: 0, message: '', data: { id: job.id, running: true } }
     } catch (e) {
@@ -530,13 +1035,33 @@ module.exports = {
       return
     }
 
+    const hostScan = body.host_scan === undefined
+      ? old.host_scan !== false
+      : (body.host_scan === true || body.host_scan === 'true' || body.host_scan === 1 || body.host_scan === '1')
+    const hostBinaryAmd64 = String(body.host_binary_amd64 !== undefined ? body.host_binary_amd64 : (old.host_binary_amd64 || '')).trim()
+    const hostBinaryArm64 = String(body.host_binary_arm64 !== undefined ? body.host_binary_arm64 : (old.host_binary_arm64 || '')).trim()
+    for (const [name, file] of [['amd64', hostBinaryAmd64], ['arm64', hostBinaryArm64]]) {
+      if (!file) continue
+      try {
+        const st = fs.statSync(file)
+        if (!st.isFile()) throw new Error('not file')
+      } catch (e) {
+        ctx.status = 400
+        ctx.body = { status: 400, message: `${name} 节点扫描器路径不存在或不是文件: ${file}` }
+        return
+      }
+    }
+
     const current = Object.assign({}, config.data(), {
       vulnscan: {
         enabled,
         time: String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0'),
         binary_path: binaryPath,
         default_ports: ports,
-        targets
+        targets,
+        host_scan: hostScan,
+        host_binary_amd64: hostBinaryAmd64,
+        host_binary_arm64: hostBinaryArm64
       }
     })
     await config.save(current)

@@ -213,7 +213,8 @@ const TOOLS = [
         only: { type: 'string', description: '只扫描类别：swagger,actuator,druid,eureka,spring,nacos,tomcat,shiro' },
         prefix: { type: 'string', description: '应用上下文路径，如 /api' },
         host_header: { type: 'string', description: '强制 Host 头（虚拟主机场景）' },
-        no_discover: { type: 'boolean', description: '关闭上下文路径/JS 关键字发现' }
+        no_discover: { type: 'boolean', description: '关闭上下文路径/JS 关键字发现' },
+        host_scan: { type: 'boolean', description: '是否在目标节点本机执行 sbscan --host-scan 软件漏洞检测（默认跟随面板设置）' }
       }
     }
   },
@@ -339,7 +340,8 @@ async function callTool(name, args) {
         only: args.only,
         prefix: args.prefix,
         host_header: args.host_header,
-        no_discover: args.no_discover
+        no_discover: args.no_discover,
+        host_scan: args.host_scan
       })
       return toolText({ report_id: job.id, running: true, message: '漏洞扫描已启动，稍后用 list_vulnerability_reports 查看进度' })
     }

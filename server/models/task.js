@@ -134,6 +134,16 @@ module.exports = {
     }
   },
 
+  // 任务文件使用完毕后立即清理，避免 5GB/多节点场景长期占用磁盘
+  async removeFile(token) {
+    await sqlite.init()
+    const row = sqlite.queryOne('SELECT path FROM task_files WHERE token = ?', [String(token || '')])
+    sqlite.execute('DELETE FROM task_files WHERE token = ?', [String(token || '')])
+    if (row && row.path) {
+      try { fs.unlinkSync(row.path) } catch (e) {}
+    }
+  },
+
   // 清理过期任务与临时文件 (默认保留 24 小时，便于排查)
   async cleanup(ttlMs = 24 * 3600 * 1000) {
     await sqlite.init()
