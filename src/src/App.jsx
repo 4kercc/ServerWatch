@@ -9,6 +9,7 @@ import ServerRemove from './pages/ServerRemove'
 import Setting from './pages/Setting'
 import Discover from './pages/Discover'
 import Inspection from './pages/Inspection'
+import Vulnerability from './pages/Vulnerability'
 import SignIn from './pages/SignIn'
 import http from './lib/http'
 
@@ -112,6 +113,7 @@ export default function App() {
           <Route path="server/:id/remove" element={<RequireAuth><ServerRemove /></RequireAuth>} />
           <Route path="discover" element={<RequireAuth><Discover /></RequireAuth>} />
           <Route path="inspection" element={<RequireAuth><Inspection /></RequireAuth>} />
+          <Route path="vulnerability" element={<RequireAuth><Vulnerability /></RequireAuth>} />
           <Route path="setting" element={<RequireAuth><Setting /></RequireAuth>} />
         </Route>
 

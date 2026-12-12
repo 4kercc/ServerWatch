@@ -26,6 +26,13 @@ var cfg = {
     "time": "03:00",
     "ignore_units": []
   },
+  "vulnscan": {
+    "enabled": false,
+    "time": "04:00",
+    "binary_path": "",
+    "default_ports": "80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888"
+  },
+  "mcp_key": generateRandomString(32),
   "alert": {
     "fail_count": 3,
     "offline_duration": 100,
@@ -111,6 +118,22 @@ function init(instance){
         cfg.inspection = Object.assign({ enabled: false, time: '03:00', ignore_units: [] }, cfg.inspection)
         if (!Array.isArray(cfg.inspection.ignore_units)) cfg.inspection.ignore_units = []
       }
+      if (!cfg.vulnscan || typeof cfg.vulnscan !== 'object') {
+        cfg.vulnscan = {
+          enabled: false,
+          time: '04:00',
+          binary_path: '',
+          default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888'
+        }
+      } else {
+        cfg.vulnscan = Object.assign({
+          enabled: false,
+          time: '04:00',
+          binary_path: '',
+          default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888'
+        }, cfg.vulnscan)
+      }
+      if (!cfg.mcp_key) cfg.mcp_key = generateRandomString(32)
       fs.writeFileSync(config_path, JSON.stringify(cfg, null, 2))
     } catch(e) {}
     launcher(cfg, false)
@@ -194,6 +217,9 @@ async function save(d){
   }
   if (!d.discover_key && cfg.discover_key) {
     d.discover_key = cfg.discover_key
+  }
+  if (!d.mcp_key && cfg.mcp_key) {
+    d.mcp_key = cfg.mcp_key
   }
   // 保持原有 SMTP 授权码 (若提交时为空则保留原密码)
   if (d.alert && cfg.alert) {

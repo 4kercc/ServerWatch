@@ -66,6 +66,20 @@ router.delete('/api/inspection/report/:id', authorize.check, inspection.remove)
 // 3.5 Web 终端 (管理员专属：SSH 交互终端 / 探针命令控制台)
 router.post('/api/terminal/ticket', authorize.check, terminal.createTicket)
 
+// 3.6 漏洞扫描 (管理员专属：sbscan 在线扫描 / 每日定时 / HTML 报告)
+const vulnscan = require('../controllers/vulnscan')
+router.get('/api/vulnscan/overview', authorize.check, vulnscan.overview)
+router.post('/api/vulnscan/run', authorize.check, vulnscan.run)
+router.post('/api/vulnscan/settings', authorize.check, vulnscan.settings)
+router.get('/api/vulnscan/report/:id/download', authorize.check, vulnscan.download)
+router.get('/api/vulnscan/reports/download-all', authorize.check, vulnscan.downloadAll)
+router.delete('/api/vulnscan/report/:id', authorize.check, vulnscan.remove)
+
+// 3.7 标准 MCP 服务 (供其他 Agent 调用，使用 mcp_key 鉴权)
+const mcp = require('../controllers/mcp')
+router.post('/mcp', mcp.handler)
+router.post('/api/mcp', mcp.handler)
+
 // 4. 探针客户端路由
 router.use('/client', client.routes(), client.allowedMethods())
 

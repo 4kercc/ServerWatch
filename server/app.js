@@ -142,5 +142,12 @@ if (!isDaemon && command === 'ssl') {
     inspectionService.tickSchedule().catch(e => console.error('[Inspection Scheduler]', e))
   }, 30 * 1000)
 
+  // 漏洞扫描：清理中断任务 + 每 30 秒检查一次每日定时扫描
+  const vulnscanService = require('./controllers/vulnscan')
+  vulnscanService.recover().catch(() => {})
+  setInterval(() => {
+    vulnscanService.tickSchedule().catch(e => console.error('[Vulnscan Scheduler]', e))
+  }, 30 * 1000)
+
   module.exports = app
 }

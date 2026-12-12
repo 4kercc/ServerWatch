@@ -40,3 +40,6 @@ task_files/
 
 # Inspection reports
 reports/
+
+# Vulnerability scan reports
+vuln_reports/

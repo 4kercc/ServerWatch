@@ -182,6 +182,25 @@ async function init() {
     );
     CREATE INDEX IF NOT EXISTS idx_inspection_created ON inspection_reports(created_at DESC);
 
+    -- 漏洞扫描报告：调用 sbscan 生成 JSON，再渲染为 HTML 落盘
+    CREATE TABLE IF NOT EXISTS vuln_reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT DEFAULT '',
+      created_at INTEGER DEFAULT 0,
+      trigger_type TEXT DEFAULT 'manual',
+      status TEXT DEFAULT 'running',
+      target TEXT DEFAULT '',
+      total_hosts INTEGER DEFAULT 0,
+      critical INTEGER DEFAULT 0,
+      high INTEGER DEFAULT 0,
+      medium INTEGER DEFAULT 0,
+      low INTEGER DEFAULT 0,
+      info INTEGER DEFAULT 0,
+      summary TEXT DEFAULT '{}',
+      error TEXT DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_vuln_created ON vuln_reports(created_at DESC);
+
     CREATE INDEX IF NOT EXISTS idx_node_history_node_time ON node_history(node_id, timestamp);
   `)
 

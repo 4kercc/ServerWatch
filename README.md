@@ -72,6 +72,17 @@ https://github.com/4kercc/ServerWatch/raw/master/assets/demo.mp4
   - **自包含 HTML 报告**：汇总卡片 + 每节点指标进度条、磁盘表、端口列表、Top 进程与告警明细；支持在线查看、下载、删除，报告永久保存可随时回溯；支持**一键下载全部报告**（打包 ZIP，附 reports-index.txt 清单），历史列表每页最多 100 条自动分页。
   - **每日定时巡检**：可开关并设置执行时间（默认 03:00），服务重启后会补跑当天尚未执行的巡检；报告按时间归档，可随时回看。
 
+- 🐞 **在线漏洞扫描 & 每日定时报告**：
+  - 集成 sbscan 扫描器，针对节点/任意 IP、CIDR、IP 段做 Spring Boot / Swagger / Actuator 未授权、Druid/Eureka/Nacos、主机软件版本漏洞扫描。
+  - 面板内可直接配置扫描器路径、默认端口、每日定时（默认 04:00，可开关）；支持只扫描指定类别、上下文路径、Host 头等参数。
+  - 扫描结果生成自包含 HTML 报告（严重/高危/中危/低危分级、URL、证据、修复建议、CVE），支持在线查看、下载、打包 ZIP 下载全部、删除，永久保存 + 100 条/页分页。
+  - 扫描由 ServerWatch 服务端发起，目标需从服务端网络可达；若未放置 sbscan 二进制，页面会提示配置路径并跳过定时任务。
+
+- 🤖 **标准 MCP 服务（供其他 Agent 调用）**：
+  - 内置标准 MCP HTTP 端点 `POST /mcp`（JSON-RPC 2.0），支持 `initialize` / `tools/list` / `tools/call` / `ping`。
+  - 提供工具：`list_nodes`、`get_node`、`exec_command`、`batch_exec`、`run_inspection`、`list_inspection_reports`、`run_vulnerability_scan`、`list_vulnerability_reports`、`get_report`。
+  - 鉴权：`Authorization: Bearer <MCP Key>`（也支持 `X-MCP-Key` 或 `?key=`）；MCP Key 与端点可在「系统配置 → 常规与安全 → MCP 服务」查看/复制。
+
 - 🖥️ **Web 终端 (SSH / 探针双模式)**：
   - 巡检面板「节点连接」区可直接打开服务器终端，无需另开 Xshell/SSH 客户端。
   - **SSH 模式**：完整交互式 Shell，支持 vim/top 等全屏程序，走 ssh2 直连（需节点配置密码或私钥）。

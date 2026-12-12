@@ -2,7 +2,8 @@ import React, { useState, useEffect } from 'react'
 import http from '../lib/http'
 import {
   Settings, Bell, Save, CheckCircle2, AlertCircle, RefreshCw, Eye, EyeOff,
-  Send, Mail, ShieldAlert, Sliders, Database, Globe2, Layers, Check, Lock
+  Send, Mail, ShieldAlert, Sliders, Database, Globe2, Layers, Check, Lock,
+  Copy, KeyRound
 } from 'lucide-react'
 
 export default function Setting() {
@@ -36,10 +37,39 @@ export default function Setting() {
   
   const [testingTg, setTestingTg] = useState(false)
   const [testingSmtp, setTestingSmtp] = useState(false)
+  const [mcpKey, setMcpKey] = useState('')
+  const [showMcpKey, setShowMcpKey] = useState(false)
+  const [copiedMcp, setCopiedMcp] = useState('')
 
   const showSuccess = (msg) => {
     setSuccess(msg)
     setTimeout(() => setSuccess(''), 3500)
+  }
+
+  const copyMcp = (text, label) => {
+    const done = () => {
+      setCopiedMcp(label)
+      setTimeout(() => setCopiedMcp(''), 2000)
+    }
+    const fallback = () => {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.left = '-999999px'
+        document.body.appendChild(ta)
+        ta.focus()
+        ta.select()
+        document.execCommand('copy')
+        document.body.removeChild(ta)
+        done()
+      } catch (e) {}
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done).catch(fallback)
+    } else {
+      fallback()
+    }
   }
 
   useEffect(() => {
@@ -49,6 +79,7 @@ export default function Setting() {
         if (res && res.data) {
           const d = res.data
           const a = d.alert || {}
+          setMcpKey(d.mcp_key || '')
           setForm({
             username: d.username || 'admin',
             password: d.password || '',
@@ -611,6 +642,63 @@ export default function Setting() {
                     <p className="text-[11px] text-muted-foreground">更改端口后服务端监听器将自动重启绑定新端口。</p>
                   </div>
 
+                </div>
+
+                {/* MCP 接入 */}
+                <div className="bg-card border border-border rounded-2xl p-5 sm:p-6 space-y-4 shadow-sm">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-muted-foreground" />
+                    <h3 className="text-sm font-bold text-foreground">MCP 服务（供其他 Agent 调用）</h3>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary/10 text-primary font-mono">HTTP</span>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                    标准 MCP（JSON-RPC 2.0）端点，支持 initialize / tools/list / tools/call。可用于节点列表、单机/批量命令执行、巡检报告与漏洞扫描报告。
+                  </p>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-medium text-muted-foreground">MCP 端点</label>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 px-3 py-2 text-xs bg-background border border-border rounded-lg font-mono text-foreground truncate select-all">
+                        {window.location.origin}/mcp
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => copyMcp(window.location.origin + '/mcp', 'endpoint')}
+                        className="flex items-center justify-center h-9 w-9 rounded-lg border border-border bg-muted/40 hover:bg-muted transition flex-shrink-0"
+                        title="复制端点"
+                      >
+                        {copiedMcp === 'endpoint' ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4 text-muted-foreground" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-medium text-muted-foreground">MCP Key</label>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 px-3 py-2 text-xs bg-background border border-border rounded-lg font-mono text-foreground truncate select-all">
+                        {showMcpKey ? (mcpKey || '未生成') : '••••••••••••••••••••••••'}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => setShowMcpKey(!showMcpKey)}
+                        className="px-2.5 h-9 rounded-lg border border-border bg-muted/40 hover:bg-muted text-[11px] text-muted-foreground hover:text-foreground transition flex-shrink-0"
+                      >
+                        {showMcpKey ? '隐藏' : '显示'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyMcp(mcpKey, 'key')}
+                        className="flex items-center justify-center h-9 w-9 rounded-lg border border-border bg-muted/40 hover:bg-muted transition flex-shrink-0"
+                        title="复制 MCP Key"
+                      >
+                        {copiedMcp === 'key' ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4 text-muted-foreground" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                    客户端请求头：<code className="font-mono text-foreground">Authorization: Bearer &lt;MCP Key&gt;</code>；也可使用 <code className="font-mono">X-MCP-Key</code> 头或 <code className="font-mono">?key=</code> 查询参数。
+                  </p>
                 </div>
               </div>
             )}

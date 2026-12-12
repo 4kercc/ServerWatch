@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom'
-import { Activity, Settings, LogOut, LogIn, Shield, Sun, Moon, ArrowDown, ArrowUp, User, Radar, ClipboardCheck } from 'lucide-react'
+import { Activity, Settings, LogOut, LogIn, Shield, Sun, Moon, ArrowDown, ArrowUp, User, Radar, ClipboardCheck, Bug } from 'lucide-react'
 
 export default function Layout({ onlineCount = 0, totalCount = 0, txTotal = 0, rxTotal = 0 }) {
   const location = useLocation()
@@ -119,6 +119,14 @@ export default function Layout({ onlineCount = 0, totalCount = 0, txTotal = 0, r
                       >
                         <ClipboardCheck className="h-4 w-4 text-muted-foreground" />
                         巡检报告
+                      </Link>
+                      <Link
+                        to="/vulnerability"
+                        onClick={() => setUserMenuOpen(false)}
+                        className="flex items-center gap-2.5 px-3 py-2 text-sm rounded-md hover:bg-muted transition text-foreground"
+                      >
+                        <Bug className="h-4 w-4 text-muted-foreground" />
+                        漏洞扫描
                       </Link>
                       <Link
                         to="/discover"

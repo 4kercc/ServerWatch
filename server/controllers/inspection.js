@@ -588,6 +588,7 @@ async function tickSchedule() {
 
 module.exports = {
   tickSchedule,
+  startJob,
 
   async overview(ctx) {
     const cfg = config.data().inspection || { enabled: false, time: '03:00' }
