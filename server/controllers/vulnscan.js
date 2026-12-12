@@ -61,6 +61,20 @@ function resolveBinary() {
   return ''
 }
 
+// sbscan 参数白名单：目标/端口/类别等最终会进入子进程 argv，
+// 这里统一拒绝控制字符与以 "-" 开头的值，防止被解析成扫描器自身参数。
+const SCAN_ARG_RE = /^[A-Za-z0-9.,:_/\[\]-]+$/
+
+function sanitizeScanArg(value, maxLen = 255) {
+  const s = String(value == null ? '' : value).trim()
+  if (!s) return ''
+  if (/[\x00-\x1f\x7f]/.test(s)) throw new Error('扫描参数包含非法控制字符')
+  if (s.length > maxLen) throw new Error('扫描参数过长')
+  if (!SCAN_ARG_RE.test(s)) throw new Error('扫描参数包含非法字符: ' + s.slice(0, 40))
+  if (/^-/.test(s)) throw new Error('扫描参数不能以 "-" 开头')
+  return s
+}
+
 function parseTargetList(input) {
   let list = []
   if (Array.isArray(input)) list = input
@@ -68,6 +82,9 @@ function parseTargetList(input) {
   list = list.map((s) => String(s || '').trim()).filter(Boolean)
   if (list.length > MAX_TARGETS) {
     throw new Error(`单次最多 ${MAX_TARGETS} 个目标（CIDR/网段算 1 个）`)
+  }
+  for (const item of list) {
+    sanitizeScanArg(item)
   }
   return [...new Set(list)]
 }
@@ -865,6 +882,9 @@ async function startJob(triggerType, options = {}) {
     throw new Error('没有可扫描的目标：请填写 IP/网段，或先接入至少一个节点')
   }
   const ports = normalizePorts(options.ports || cfg.default_ports)
+  const scanOnly = sanitizeScanArg(options.only)
+  const scanPrefix = sanitizeScanArg(options.prefix)
+  const scanHostHeader = sanitizeScanArg(options.host_header || options.hostHeader)
   const hostScan = options.host_scan === undefined
     ? cfg.host_scan !== false
     : (options.host_scan === true || options.host_scan === 'true' || options.host_scan === 1 || options.host_scan === '1')
@@ -889,9 +909,9 @@ async function startJob(triggerType, options = {}) {
 
   generateReport(id, filename, {
     bin, targets, ports,
-    only: options.only,
-    prefix: options.prefix,
-    hostHeader: options.host_header || options.hostHeader,
+    only: scanOnly,
+    prefix: scanPrefix,
+    hostHeader: scanHostHeader,
     noDiscover: Boolean(options.no_discover || options.noDiscover),
     hostScan,
     nodes: allNodes,
@@ -1128,7 +1148,10 @@ module.exports = {
   async remove(ctx) {
     const report = await vulnService.remove(ctx.params.id)
     if (report && report.filename) {
-      try { fs.unlinkSync(path.join(VULN_DIR, report.filename)) } catch (e) {}
+      const filePath = path.resolve(VULN_DIR, report.filename)
+      if (filePath.startsWith(VULN_DIR + path.sep)) {
+        try { fs.unlinkSync(filePath) } catch (e) {}
+      }
     }
     ctx.body = { status: 0, message: '已删除', data: null }
   },

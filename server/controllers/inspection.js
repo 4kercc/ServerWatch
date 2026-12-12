@@ -735,7 +735,10 @@ module.exports = {
   async remove(ctx) {
     const report = await reportService.remove(ctx.params.id)
     if (report && report.filename) {
-      try { fs.unlinkSync(path.join(REPORTS_DIR, report.filename)) } catch (e) {}
+      const filePath = path.resolve(REPORTS_DIR, report.filename)
+      if (filePath.startsWith(REPORTS_DIR + path.sep)) {
+        try { fs.unlinkSync(filePath) } catch (e) {}
+      }
     }
     ctx.body = { status: 0, message: '已删除', data: null }
   },

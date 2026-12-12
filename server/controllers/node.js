@@ -2,9 +2,10 @@ const service = require('./../models/node')
 const config = require('./../config')
 const shortid = require('shortid')
 const _ = require('../utils/_')
+const { safeOrigin, shq } = require('../utils/origin')
 
 const getShell = (f) => {
-  return 'wget --no-check-certificate -T 30 -t 1 -qO- ' + f + ' | bash'
+  return 'wget --no-check-certificate -T 30 -t 1 -qO- ' + shq(f) + ' | bash'
 }
 
 // 访客模式敏感信息脱敏过滤器 (隐藏 IP 末位、掩盖进程详情、彻底抹除未安装脚本信息、隐藏底层对接 Token)
@@ -119,8 +120,8 @@ module.exports = {
         ssh_user: data.ssh_user || 'root',
         has_ssh_password: Boolean(data.ssh_password),
         has_ssh_key: Boolean(data.ssh_key),
-        uninstall_script: getShell(ctx.origin + '/client/uninstall/' + data.id),
-        install_script: getShell(ctx.origin + '/client/install/' + data.id)
+        uninstall_script: getShell(safeOrigin(ctx) + '/client/uninstall/' + data.id),
+        install_script: getShell(safeOrigin(ctx) + '/client/install/' + data.id)
       }
     } else {
       result.status = 412
@@ -186,7 +187,7 @@ module.exports = {
       }
 
       if (!data.installed) {
-        data.script = getShell(ctx.origin + '/client/install/' + data.id)
+        data.script = getShell(safeOrigin(ctx) + '/client/install/' + data.id)
         delete data.history
       }
 
@@ -195,7 +196,7 @@ module.exports = {
         data = sanitizeForGuest(data)
       } else {
         // 管理员模式带上真实安装脚本与对接信息
-        data.script = getShell(ctx.origin + '/client/install/' + data.id)
+        data.script = getShell(safeOrigin(ctx) + '/client/install/' + data.id)
       }
       // 任何情况下详情接口都不返回 SSH 密码/私钥明文 (凭据仅服务端批量下发内部使用)
       delete data.ssh_password

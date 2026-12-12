@@ -2,8 +2,10 @@ const service = require('./../models/node')
 const taskService = require('./../models/task')
 const config = require('./../config')
 const fs = require('fs')
+const crypto = require('crypto')
 const _ = require('../utils/_')
 const format = require('../utils/format')
+const { safeOrigin } = require('../utils/origin')
 const path = require('path')
 const shortid = require('shortid')
 const staticData = require('../static_assets')
@@ -95,7 +97,7 @@ const MAX_TASK_OUTPUT_CHARS = 128 * 1024
  * 执行完成再 POST 回 /client/task/:token/result 上报结果。
  */
 function buildTaskScript(ctx, token, task) {
-  const host = ctx.origin
+  const host = safeOrigin(ctx)
   const resultUrl = host + '/client/task/' + encodeURIComponent(token) + '/result'
   const p = task.payload || {}
   const taskId = parseInt(task.id, 10) || 0
@@ -217,7 +219,7 @@ module.exports = {
         return
       }
       let sh = getShellContent('install.sh')
-      let host = ctx.origin + '/client/agent/' + id
+      let host = safeOrigin(ctx) + '/client/agent/' + id
       sh = sh.replace(/__HOST__/g, host)
             .replace('__TOKEN__', 'DISCOVER ' + id)
             .replace('__INTERVAL__', createInterval(5))
@@ -231,7 +233,7 @@ module.exports = {
       if(obj){
         let sh = getShellContent('install.sh')
 
-        let host = ctx.origin + '/client/agent/' + id
+        let host = safeOrigin(ctx) + '/client/agent/' + id
 
         let update_interval = obj.update_interval || 5
 
@@ -258,7 +260,7 @@ module.exports = {
       if(isValid){
         let sh = getShellContent('uninstall.sh')
 
-        let host = ctx.origin + '/client/remove/' + id
+        let host = safeOrigin(ctx) + '/client/remove/' + id
 
         sh = sh.replace(/__HOST__/g , host)
               .replace('__TOKEN__',id)
@@ -307,10 +309,10 @@ module.exports = {
         }
 
         let sh = getShellContent('agent.sh')
-        sh = sh.replace(/__UPDATE_HOST__/g, ctx.origin + '/client/update')
-              .replace(/__PUSH_HOST__/g, ctx.origin + '/client/push/' + id)
-              .replace(/__AGENT_HOST__/g, ctx.origin + '/client/agent/' + id)
-              .replace(/__HOST__/g, ctx.origin + '/client/update')
+        sh = sh.replace(/__UPDATE_HOST__/g, safeOrigin(ctx) + '/client/update')
+              .replace(/__PUSH_HOST__/g, safeOrigin(ctx) + '/client/push/' + id)
+              .replace(/__AGENT_HOST__/g, safeOrigin(ctx) + '/client/agent/' + id)
+              .replace(/__HOST__/g, safeOrigin(ctx) + '/client/update')
         ctx.type = 'text/plain; charset=utf-8'
         ctx.body = sh.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
         return
@@ -329,11 +331,11 @@ module.exports = {
 
         let sh = getShellContent('agent.sh')
 
-        let host = ctx.origin + '/client/update'
+        let host = safeOrigin(ctx) + '/client/update'
 
         sh = sh.replace(/__UPDATE_HOST__/g, host)
               .replace(/__PUSH_HOST__/g, host)
-              .replace(/__AGENT_HOST__/g, ctx.origin + '/client/agent/' + id)
+              .replace(/__AGENT_HOST__/g, safeOrigin(ctx) + '/client/agent/' + id)
               .replace(/__HOST__/g , host)
 
         // 仅安装阶段 (POST) 回填节点元数据；探针自更新走 GET，不得覆盖已有 IP/位置信息
@@ -466,8 +468,13 @@ module.exports = {
   async push(ctx){
     const cfg = config.data()
     const key = ctx.params.key
+    const expected = String(cfg.discover_key || '')
 
-    if (!key || key !== cfg.discover_key) {
+    // 常数时间比较，防时序侧信道
+    const keyOk = expected.length > 0
+      && expected.length === String(key || '').length
+      && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(String(key || '')))
+    if (!keyOk) {
       ctx.status = 403
       ctx.body = 'invalid key'
       return
