@@ -30,7 +30,8 @@ var cfg = {
     "enabled": false,
     "time": "04:00",
     "binary_path": "",
-    "default_ports": "80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888"
+    "default_ports": "80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888",
+    "targets": []
   },
   "mcp_key": generateRandomString(32),
   "alert": {
@@ -123,15 +124,18 @@ function init(instance){
           enabled: false,
           time: '04:00',
           binary_path: '',
-          default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888'
+          default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888',
+          targets: []
         }
       } else {
         cfg.vulnscan = Object.assign({
           enabled: false,
           time: '04:00',
           binary_path: '',
-          default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888'
+          default_ports: '80,443,8080,8081,8082,8443,9000,9090,9091,10000,7001,7002,8000,8888',
+          targets: []
         }, cfg.vulnscan)
+        if (!Array.isArray(cfg.vulnscan.targets)) cfg.vulnscan.targets = []
       }
       if (!cfg.mcp_key) cfg.mcp_key = generateRandomString(32)
       fs.writeFileSync(config_path, JSON.stringify(cfg, null, 2))

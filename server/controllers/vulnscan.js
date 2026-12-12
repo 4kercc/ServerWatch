@@ -9,7 +9,7 @@ const vulnService = require('../models/vuln')
 
 const VULN_DIR = path.resolve(process.cwd(), 'vuln_reports')
 const MAX_LIST = 5000
-const MAX_TARGETS = 64
+const MAX_TARGETS = 256
 const MAX_SCAN_MS = 60 * 60 * 1000
 
 let runningJob = null
@@ -50,11 +50,19 @@ function resolveBinary() {
   return ''
 }
 
-function normalizeTargets(input, nodes) {
+function parseTargetList(input) {
   let list = []
   if (Array.isArray(input)) list = input
   else if (typeof input === 'string') list = input.split(/[\s,]+/)
   list = list.map((s) => String(s || '').trim()).filter(Boolean)
+  if (list.length > MAX_TARGETS) {
+    throw new Error(`单次最多 ${MAX_TARGETS} 个目标（CIDR/网段算 1 个）`)
+  }
+  return [...new Set(list)]
+}
+
+function normalizeTargets(input, nodes) {
+  let list = parseTargetList(input)
 
   if (!list.length) {
     list = [...new Set((nodes || []).map((n) => String(n.ip || '').trim()).filter(Boolean))]
@@ -406,7 +414,7 @@ async function tickSchedule() {
   if (runningJob) return
   if (await vulnService.hasScheduledSince(scheduled)) return
   try {
-    await startJob('scheduled', {})
+    await startJob('scheduled', { targets: cfg.targets || [] })
   } catch (e) {
     console.error('[Vulnscan Scheduler]', e.message)
   }
@@ -420,6 +428,7 @@ function publicSettings() {
     time: cfg.time || '04:00',
     binary_path: cfg.binary_path || '',
     default_ports: cfg.default_ports || DEFAULT_PORTS,
+    targets: Array.isArray(cfg.targets) ? cfg.targets : [],
     resolved_binary: resolved,
     binary_found: Boolean(resolved)
   }
@@ -431,13 +440,25 @@ module.exports = {
 
   async overview(ctx) {
     const reports = await vulnService.list(MAX_LIST)
+    const nodes = await nodeService.getNodesWithoutHistory()
+    const now = Date.now()
+    const servers = nodes
+      .filter((n) => String(n.ip || '').trim())
+      .map((n) => ({
+        id: n.index_id || n.id,
+        label: n.label || n.hostname || n.ip,
+        ip: n.ip,
+        online: now - n.time_response < 30000,
+        installed: Boolean(n.installed)
+      }))
     ctx.body = {
       status: 0,
       message: '',
       data: {
         settings: publicSettings(),
         running: runningJob ? { id: runningJob.id } : null,
-        reports
+        reports,
+        servers
       }
     }
   },
@@ -500,12 +521,22 @@ module.exports = {
       }
     }
 
+    let targets
+    try {
+      targets = parseTargetList(body.targets !== undefined ? body.targets : (old.targets || []))
+    } catch (e) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: e.message }
+      return
+    }
+
     const current = Object.assign({}, config.data(), {
       vulnscan: {
         enabled,
         time: String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0'),
         binary_path: binaryPath,
-        default_ports: ports
+        default_ports: ports,
+        targets
       }
     })
     await config.save(current)
