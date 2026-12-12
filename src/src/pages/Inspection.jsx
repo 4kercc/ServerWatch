@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import http from '../lib/http'
 import TerminalModal from '../components/TerminalModal'
+import ReportPreviewModal from '../components/ReportPreviewModal'
 import {
   ClipboardCheck, Play, Download, Eye, Trash2, RefreshCw, Clock,
   AlertCircle, CheckCircle2, Loader2, CalendarClock, FileText,
@@ -45,6 +46,7 @@ export default function Inspection() {
   const [running, setRunning] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [preview, setPreview] = useState({ open: false, loading: false, html: '', title: '', error: '', report: null })
   const [nodes, setNodes] = useState([])
   const [termSession, setTermSession] = useState({ open: false, node: null, mode: 'ssh' })
   const [ignoreOpen, setIgnoreOpen] = useState(false)
@@ -162,14 +164,25 @@ export default function Inspection() {
   }
 
   const handleView = async (report) => {
+    setPreview({
+      open: true,
+      loading: true,
+      html: '',
+      title: `巡检报告 #${report.id}`,
+      error: '',
+      report
+    })
     try {
       const blob = await fetchReportBlob(report.id)
-      const url = URL.createObjectURL(blob)
-      window.open(url, '_blank')
-      setTimeout(() => URL.revokeObjectURL(url), 60 * 1000)
+      const html = await blob.text()
+      setPreview((prev) => ({ ...prev, loading: false, html }))
     } catch (e) {
-      setError('打开报告失败')
+      setPreview((prev) => ({ ...prev, loading: false, error: '加载报告失败，请尝试下载后打开' }))
     }
+  }
+
+  const closePreview = () => {
+    setPreview((prev) => ({ ...prev, open: false, html: '', report: null, error: '' }))
   }
 
   const handleDownload = async (report) => {
@@ -619,6 +632,16 @@ export default function Inspection() {
         node={termSession.node}
         mode={termSession.mode}
         onClose={() => setTermSession({ open: false, node: null, mode: 'ssh' })}
+      />
+
+      <ReportPreviewModal
+        open={preview.open}
+        title={preview.title}
+        html={preview.html}
+        loading={preview.loading}
+        error={preview.error}
+        onClose={closePreview}
+        onDownload={preview.report ? () => handleDownload(preview.report) : null}
       />
     </div>
   )
