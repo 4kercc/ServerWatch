@@ -589,54 +589,171 @@ function renderHtml({ report, findings, hostScans = [], hostFindings = [], optio
   const hostSkippedCount = (hostScans || []).filter((s) => s.status === 'skipped').length
   const hostRuleCount = (hostScans.find((s) => s.status === 'ok' && s.report && s.report.rule_count)?.report.rule_count) || 0
 
-  const hostRows = (report.hosts || []).map((host) => {
-    const services = host.services || []
-    const svcText = services.map((s) => `${s.scheme || 'http'}://${host.host}:${s.port}${s.spring_boot ? ' [SpringBoot]' : ''}`).join('<br/>') || '-'
-    const count = services.reduce((acc, s) => acc + ((s.findings || []).length), 0)
-    return `<tr><td class="mono">${esc(host.host)}</td><td class="mono">${(host.open_ports || []).join(', ') || '-'}</td><td>${svcText}</td><td>${count}</td></tr>`
-  }).join('')
+  // 按主机 IP 聚合：网络/Web 漏洞 + 节点主机软件漏洞，报告按 IP 分区展示
+  const groupMap = new Map()
+  const ensureGroup = (host, label) => {
+    const key = String(host || '').trim() || '未知主机'
+    if (!groupMap.has(key)) groupMap.set(key, { key, label: '', network: [], host: [], scan: null })
+    const group = groupMap.get(key)
+    if (label && !group.label && String(label).trim() !== key) group.label = String(label).trim()
+    return group
+  }
+  for (const host of report.hosts || []) ensureGroup(host.host, '')
+  for (const f of findings) ensureGroup(f.host, '').network.push(f)
+  for (const f of hostFindings) {
+    const key = f.ip || f.host
+    const group = ensureGroup(key, f.ip ? f.host : '')
+    group.host.push(f)
+  }
+  for (const entry of hostScans || []) {
+    if (!entry || !entry.host) continue
+    ensureGroup(entry.host, entry.label).scan = entry
+  }
 
-  const findingRows = findings.map((f) => `
+  const networkHostByKey = new Map()
+  for (const host of report.hosts || []) {
+    networkHostByKey.set(String(host.host || '').trim(), host)
+  }
+
+  const countGroup = (group) => {
+    const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0, total: 0 }
+    for (const f of [...group.network, ...group.host]) {
+      if (counts[f.severity] !== undefined) counts[f.severity]++
+    }
+    counts.total = counts.critical + counts.high + counts.medium + counts.low + counts.info
+    return counts
+  }
+  const riskOf = (group) => {
+    const c = countGroup(group)
+    return c.critical * 100000 + c.high * 1000 + c.medium * 100 + c.low * 10 + c.info
+  }
+  const groups = [...groupMap.values()].sort((a, b) => {
+    const diff = riskOf(b) - riskOf(a)
+    if (diff !== 0) return diff
+    const ia = ipv4ToInt(a.key)
+    const ib = ipv4ToInt(b.key)
+    if (ia != null && ib != null) return ia - ib
+    return a.key.localeCompare(b.key)
+  })
+
+  const usedSlugs = new Set()
+  for (const group of groups) {
+    let base = 'host-' + group.key.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    if (!base || base === 'host-') base = 'host-unknown'
+    let slug = base
+    let index = 2
+    while (usedSlugs.has(slug)) slug = base + '-' + index++
+    usedSlugs.add(slug)
+    group.slug = slug
+  }
+
+  const hostTitle = (group) => {
+    const label = group.label && group.label !== group.key ? group.label + ' · ' : ''
+    return label + group.key
+  }
+
+  const severityPills = (counts) => {
+    const pills = [
+      counts.critical ? `<span class="pill sev-critical">严重 ${counts.critical}</span>` : '',
+      counts.high ? `<span class="pill sev-high">高危 ${counts.high}</span>` : '',
+      counts.medium ? `<span class="pill sev-medium">中危 ${counts.medium}</span>` : '',
+      counts.low ? `<span class="pill sev-low">低危 ${counts.low}</span>` : '',
+      counts.info ? `<span class="pill sev-info">信息 ${counts.info}</span>` : ''
+    ].filter(Boolean)
+    return pills.length ? pills.join('') : '<span class="pill sev-info">无漏洞</span>'
+  }
+
+  const scanStatusBadge = (entry) => {
+    if (!entry) return '<span class="badge sev-info">未执行</span>'
+    if (entry.status === 'ok') return '<span class="badge sev-low">成功</span>'
+    if (entry.status === 'skipped') return `<span class="badge sev-medium" title="${esc(entry.error || '')}">跳过</span>`
+    return `<span class="badge sev-high" title="${esc(entry.error || '')}">失败</span>`
+  }
+
+  const networkFindingRows = (list) => list.map((f) => `
     <tr>
       <td>${severityBadge(f.severity)}</td>
-      <td class="mono">${esc(f.host)}:${esc(f.port)}</td>
+      <td class="mono">${esc(f.port)}</td>
       <td>${esc(f.category)} / ${esc(f.item)}</td>
       <td><div class="find-title">${esc(f.title)}</div><div class="mono url">${esc(f.url)}</div></td>
       <td><div class="evidence">${esc(f.evidence)}</div>${f.cve ? `<div class="mono cve">${esc(f.cve)}</div>` : ''}</td>
       <td class="remediation">${esc(f.remediation || '-')}</td>
     </tr>`).join('')
 
-  const hostScanRows = (hostScans || []).map((entry) => {
-    if (entry.status === 'ok') {
-      const hs = entry.report || {}
-      const sm = hs.summary || {}
-      return `<tr>
-        <td class="mono">${esc(entry.host)}</td>
-        <td>${esc(entry.label || '-')}</td>
-        <td>${esc(hs.os || '-')}</td>
-        <td>${hs.inventory_count || 0}</td>
-        <td>${hs.rule_count || 0}</td>
-        <td class="mono">${sm.critical || 0} / ${sm.high || 0} / ${sm.medium || 0} / ${sm.low || 0} / ${sm.info || 0}</td>
-        <td><span class="badge sev-info">${esc(entry.transport || 'ok')}</span></td>
-      </tr>`
-    }
-    return `<tr>
-      <td class="mono">${esc(entry.host || '-')}</td>
-      <td>${esc(entry.label || '-')}</td>
-      <td colspan="4" class="muted">${esc(entry.error || entry.status || '未执行')}</td>
-      <td><span class="badge sev-medium">${entry.status === 'skipped' ? '跳过' : '失败'}</span></td>
-    </tr>`
-  }).join('')
-
-  const hostFindingRows = (hostFindings || []).map((f) => `
+  const hostFindingRows = (list) => list.map((f) => `
     <tr>
       <td>${severityBadge(f.severity)}</td>
-      <td class="mono">${esc(f.host)}${f.ip && f.host !== f.ip ? `<br/><span class="muted small">${esc(f.ip)}</span>` : ''}</td>
       <td>${esc(f.item || '-')}<br/><span class="muted small mono">${esc(f.matched_version || '')}</span></td>
       <td><div class="find-title">${esc(f.title)}</div>${f.advisory ? `<div class="mono url">${esc(f.advisory)}</div>` : ''}</td>
       <td><div class="evidence">${esc(f.evidence || '-')}</div>${f.cve ? `<div class="mono cve">${esc(f.cve)}</div>` : ''}</td>
       <td class="remediation">${esc(f.remediation || '-')}</td>
     </tr>`).join('')
+
+  const hostIndexRows = groups.map((group) => {
+    const counts = countGroup(group)
+    return `<tr>
+      <td class="mono"><a class="host-link" href="#${group.slug}">${esc(group.key)}</a></td>
+      <td>${esc(group.label || '-')}</td>
+      <td class="num sev-critical-text">${counts.critical}</td>
+      <td class="num sev-high-text">${counts.high}</td>
+      <td class="num sev-medium-text">${counts.medium}</td>
+      <td class="num sev-low-text">${counts.low}</td>
+      <td class="num">${counts.info}</td>
+      <td class="num total-num">${counts.total}</td>
+      <td>${scanStatusBadge(group.scan)}</td>
+      <td><a class="host-link small" href="#${group.slug}">查看</a></td>
+    </tr>`
+  }).join('')
+
+  const hostMobileCards = groups.map((group) => {
+    const counts = countGroup(group)
+    return `<a class="host-mobile-card" href="#${group.slug}">
+      <div class="host-mobile-top">
+        <span class="mono host-mobile-ip">${esc(group.key)}</span>
+        <span class="host-mobile-name">${esc(group.label || '-')}</span>
+      </div>
+      <div class="host-mobile-meta">严重 ${counts.critical} · 高危 ${counts.high} · 中危 ${counts.medium} · 低危 ${counts.low} · 信息 ${counts.info} · 合计 ${counts.total}</div>
+      <div class="host-mobile-action">查看该主机漏洞 →</div>
+    </a>`
+  }).join('')
+
+  const hostSections = groups.map((group) => {
+    const counts = countGroup(group)
+    const network = networkHostByKey.get(group.key)
+    const scan = group.scan
+    const scanReport = scan && scan.status === 'ok' ? (scan.report || {}) : null
+    const services = (network && network.services || [])
+      .map((s) => `${s.scheme || 'http'}://${group.key}:${s.port}${s.spring_boot ? ' [SpringBoot]' : ''}`)
+    const openPorts = (network && network.open_ports || []).join(', ')
+    const meta = []
+    if (openPorts) meta.push('开放端口: ' + openPorts)
+    if (services.length) meta.push('HTTP 服务: ' + services.join(' · '))
+    if (scanReport) {
+      meta.push('系统: ' + (scanReport.os || '未知'))
+      meta.push('软件项: ' + (scanReport.inventory_count || 0))
+      meta.push('规则: ' + (scanReport.rule_count || 0))
+    } else if (scan && scan.status !== 'ok') {
+      meta.push('主机软件扫描: ' + (scan.error || scan.status || '未执行'))
+    }
+
+    return `<section class="section host-section" id="${group.slug}">
+      <div class="host-head">
+        <div>
+          <h3>${esc(hostTitle(group))}</h3>
+          <div class="muted small">${meta.length ? meta.map((item) => esc(item)).join(' · ') : '暂无更多主机信息'}</div>
+        </div>
+        <a class="back-link" href="#host-index">↑ 返回主机清单</a>
+      </div>
+      <div class="sev-pills">${severityPills(counts)}</div>
+      ${group.network.length ? `<h4>网络 / Web 漏洞（${group.network.length}）</h4>
+      <div class="table-wrap"><table><thead><tr><th style="width:70px">级别</th><th style="width:110px">端口</th><th style="width:150px">类别/项</th><th>标题 / URL</th><th>证据</th><th>修复建议</th></tr></thead>
+      <tbody>${networkFindingRows(group.network)}</tbody></table></div>` : ''}
+      ${group.host.length ? `<h4>主机软件漏洞（${group.host.length}）</h4>
+      <div class="table-wrap"><table><thead><tr><th style="width:70px">级别</th><th style="width:160px">产品 / 命中版本</th><th>漏洞</th><th>证据 / 影响版本</th><th>修复建议</th></tr></thead>
+      <tbody>${hostFindingRows(group.host)}</tbody></table></div>` : ''}
+      ${!group.network.length && !group.host.length ? '<div class="empty-host">该主机未发现漏洞</div>' : ''}
+    </section>`
+  }).join('')
 
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
@@ -671,10 +788,44 @@ td{padding:8px;border-bottom:1px solid #f1f5f9;vertical-align:top}
 .evidence{white-space:pre-wrap;word-break:break-all;font-size:11.5px;color:#334155;max-height:120px;overflow:auto;background:#f8fafc;border-radius:6px;padding:6px}
 .cve{margin-top:4px;color:#b91c1c;font-size:11px}
 .remediation{color:#475569;font-size:12px;max-width:280px}
+.host-link{color:#b91c1c;font-weight:600;text-decoration:none;border-bottom:1px dashed rgba(185,28,28,.45)}
+.host-link:hover{color:#7f1d1d;border-bottom-style:solid}
+.host-index .num{text-align:center;font-variant-numeric:tabular-nums}
+.sev-critical-text{color:#7f1d1d;font-weight:700}
+.sev-high-text{color:#dc2626;font-weight:700}
+.sev-medium-text{color:#d97706;font-weight:700}
+.sev-low-text{color:#2563eb;font-weight:700}
+.total-num{font-weight:700;color:#111827}
+.host-section{scroll-margin-top:16px}
+.host-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.host-head h3{margin:0 0 4px}
+.back-link{display:inline-block;font-size:12px;color:#475569;text-decoration:none;border:1px solid #e5e7eb;background:#f8fafc;border-radius:6px;padding:4px 9px;white-space:nowrap}
+.back-link:hover{background:#f1f5f9;color:#111827}
+.sev-pills{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 4px}
+.pill{display:inline-block;font-size:11px;padding:3px 9px;border-radius:999px;font-weight:600;white-space:nowrap}
+.host-section h4{margin:18px 0 8px;font-size:13px;color:#374151}
+.table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.empty-host{padding:8px 0;color:#6b7280;font-size:12.5px}
+.host-mobile-list{display:none}
+.host-mobile-card{display:block;text-decoration:none;color:inherit;border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin-bottom:8px;background:#f8fafc}
+.host-mobile-card:active{background:#f1f5f9}
+.host-mobile-top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.host-mobile-ip{font-size:14px;font-weight:700;color:#b91c1c}
+.host-mobile-name{font-size:12px;color:#6b7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.host-mobile-meta{font-size:11.5px;color:#475569;margin-top:4px;line-height:1.7}
+.host-mobile-action{margin-top:4px;font-size:11.5px;color:#b91c1c;font-weight:600}
 .ok-banner{padding:14px 16px;border-radius:10px;background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;font-weight:600;margin-bottom:18px}
 .warn-banner{padding:12px 16px;border-radius:10px;background:#fffbeb;color:#92400e;border:1px solid #fde68a;margin-bottom:16px;font-size:12.5px}
 .foot{margin-top:30px;text-align:center;color:#94a3b8;font-size:12px}
 @media (max-width:900px){.summary{grid-template-columns:repeat(3,1fr)}}
+@media (max-width:700px){
+  #host-index .table-wrap{display:none}
+  .host-mobile-list{display:block}
+  .host-head h3{font-size:15px}
+  .host-head{gap:8px}
+  .back-link{font-size:11.5px;padding:3px 8px}
+  .host-section h4{font-size:12.5px}
+}
 @media print{body{background:#fff}.hero{box-shadow:none}.section{break-inside:avoid;box-shadow:none}.wrap{padding:0}}
 </style></head><body><div class="wrap">
 <div class="hero">
@@ -691,23 +842,16 @@ td{padding:8px;border-bottom:1px solid #f1f5f9;vertical-align:top}
   <div class="card"><div class="num" style="color:#2563eb">${low}</div><div class="label">低危</div></div>
 </div>
 ${totalFindings === 0 ? '<div class="ok-banner">未发现高置信度的 Swagger / Actuator 未授权或主机软件漏洞。</div>' : ''}
-<div class="section">
-  <h3>主机 / 服务概览</h3>
-  <table><thead><tr><th>主机</th><th>开放端口</th><th>HTTP 服务</th><th>发现数</th></tr></thead><tbody>${hostRows || '<tr><td colspan="4" class="muted">无</td></tr>'}</tbody></table>
+<div class="section" id="host-index">
+  <h3>主机清单 <span class="muted small">（点击 IP 查看该主机的漏洞清单；按风险降序）</span></h3>
+  <div class="muted small" style="margin-bottom:10px">共 ${groups.length} 台主机 · 网络/Web ${findings.length} 条 · 主机软件 ${hostFindings.length} 条 · 主机软件扫描 成功 ${hostOkCount} / 失败 ${hostFailedCount} / 跳过 ${hostSkippedCount}（规则 ${hostRuleCount} 条）</div>
+  <div class="host-mobile-list">${hostMobileCards || '<div class="muted">无</div>'}</div>
+  <div class="table-wrap">
+  <table class="host-index"><thead><tr><th>主机 IP</th><th>节点名</th><th>严重</th><th>高危</th><th>中危</th><th>低危</th><th>信息</th><th>合计</th><th>主机软件扫描</th><th></th></tr></thead>
+  <tbody>${hostIndexRows || '<tr><td colspan="10" class="muted">无</td></tr>'}</tbody></table>
+  </div>
 </div>
-<div class="section">
-  <h3>网络 / Web 漏洞明细 <span class="muted small">（${findings.length} 条，已按严重级别排序；受保护端点 ${summary.protected_endpoints || 0} 个未计入）</span></h3>
-  <table><thead><tr><th style="width:70px">级别</th><th style="width:130px">主机/端口</th><th style="width:150px">类别/项</th><th>标题 / URL</th><th>证据</th><th>修复建议</th></tr></thead>
-  <tbody>${findingRows || '<tr><td colspan="6" class="muted">无</td></tr>'}</tbody></table>
-</div>
-<div class="section">
-  <h3>主机软件漏洞 <span class="muted small">（节点本机 sbscan --host-scan，规则 ${hostRuleCount} 条；成功 ${hostOkCount} 台 / 失败 ${hostFailedCount} 台 / 跳过 ${hostSkippedCount} 台）</span></h3>
-  <table><thead><tr><th>主机 IP</th><th>节点名</th><th>系统</th><th>软件项</th><th>规则数</th><th>严重 / 高危 / 中危 / 低危 / 信息</th><th>状态</th></tr></thead>
-  <tbody>${hostScanRows || '<tr><td colspan="7" class="muted">未执行主机软件扫描（可在扫描设置中开启，或目标未匹配到可执行节点）</td></tr>'}</tbody></table>
-  <h3 style="margin-top:20px">主机软件漏洞明细 <span class="muted small">（${hostFindings.length} 条）</span></h3>
-  <table><thead><tr><th style="width:70px">级别</th><th style="width:150px">主机</th><th style="width:160px">产品 / 命中版本</th><th>漏洞</th><th>证据 / 影响版本</th><th>修复建议</th></tr></thead>
-  <tbody>${hostFindingRows || '<tr><td colspan="6" class="muted">无（或未执行主机软件扫描）</td></tr>'}</tbody></table>
-</div>
+${hostSections}
 <div class="section">
   <h3>扫描信息</h3>
   <div class="muted small">扫描器路径: <span class="mono">${esc(scannerPath)}</span> · HTTP 服务 ${summary.http_services || 0} · Spring Boot 服务 ${summary.spring_boot_services || 0} · 信息级 ${info} 条
