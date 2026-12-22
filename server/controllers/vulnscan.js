@@ -238,7 +238,16 @@ function flattenHostFindings(report, label, hostIp) {
     const key = [f.rule_id, f.matched_name, f.matched_version, f.vuln_name].join('|')
     if (seen.has(key)) continue
     seen.add(key)
+    // JAR/npm/pip 等组件需要靠具体文件路径定位所属应用；dpkg/rpm 通常没有 path
+    const paths = Array.isArray(f.paths)
+      ? f.paths.filter(Boolean)
+      : (f.path ? [f.path] : [])
+    const pathText = paths.length
+      ? '文件路径:\n' + paths.slice(0, 100).map((p) => '  ' + p).join('\n') +
+        (paths.length > 100 ? `\n  ... 共 ${paths.length} 个路径` : '')
+      : ''
     const evidence = [
+      pathText,
       f.evidence,
       f.constraint ? '约束: ' + f.constraint : '',
       f.affected_versions ? '影响版本: ' + f.affected_versions : '',
@@ -261,7 +270,9 @@ function flattenHostFindings(report, label, hostIp) {
       cve: Array.isArray(f.cve) ? f.cve.join(', ') : (f.cve || ''),
       rule_id: f.rule_id || '',
       advisory: f.advisory_no || '',
-      matched_version: f.matched_version || ''
+      matched_version: f.matched_version || '',
+      paths,
+      path_count: parseInt(f.path_count, 10) || paths.length
     })
   }
   return findings
