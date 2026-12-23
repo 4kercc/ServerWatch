@@ -76,6 +76,8 @@ export default function ReportPreviewModal({
           <iframe
             title={title || '报告预览'}
             srcDoc={html || ''}
+            sandbox=''
+            referrerPolicy="no-referrer"
             className="w-full h-full border-0 bg-white"
           />
         )}

@@ -1,23 +1,2 @@
-const config = require('../config')
-
-const account = {
-
-
-  async signin( options ) {
-    if(config.username == options.username && config.password == options.password){
-      return {
-        username : config.username,
-      }
-    }else{
-      return null
-    }
-    
-  },
-
-  async update(){
-    
-  }
-}
-
-
-module.exports = account
+// 管理员账号统一由 controllers/account.js + utils/vault.js (scrypt) 处理，本文件不再保留明文密码比较
+module.exports = {}

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
+import { downloadAgentPackage } from '../lib/download'
 import http from '../lib/http'
 import { formatByte, formatTime, formatDateTime } from '../lib/utils'
 import { CountryFlag } from '../components/CountryFlag'
@@ -257,7 +258,7 @@ export default function ServerDetail() {
 
   // 计算是否在线
   const isOnline = Boolean(snapshot.timestamp && Date.now() - snapshot.timestamp < 30000)
-  const installCmd = data?.script || `wget --no-check-certificate -qO- ${window.location.origin}/client/install/${id} | bash`
+  const installCmd = '离线只读安装包（点击下方按钮下载 ZIP，通过受信运维渠道分发后按包内 README 执行）'
 
   // 获取时间区间的文字描述
   const timeRangeLabel = timeRange === '1h' ? '1小时' : timeRange === '6h' ? '6小时' : timeRange === '24h' ? '24小时' : '7天'
@@ -438,12 +439,13 @@ export default function ServerDetail() {
           <div className="flex flex-wrap items-center gap-2.5">
             {(!isOnline || !data.installed) && (
               <button
-                onClick={() => copyScript(installCmd)}
+                onClick={async () => {
+                  try { await downloadAgentPackage(data.route_id || id, `serverwatch-agent-${id}.zip`) } catch (e) { alert('下载安装包失败：需要管理员权限且主控证书已就绪') }
+                }}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition active:scale-95 cursor-pointer"
-                title="复制当前服务器的安装与探针对接命令"
+                title="下载含专用 CA 证书与指纹的只读探针离线安装包"
               >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copied ? '已复制命令！' : '复制对接命令'}</span>
+                <span>下载离线安装包</span>
               </button>
             )}
 
@@ -470,24 +472,24 @@ export default function ServerDetail() {
         <div className="bg-card border border-border rounded-xl p-6 sm:p-8 space-y-4">
           <div className="flex items-center gap-2.5 text-amber-500 font-semibold">
             <Terminal className="h-5 w-5" />
-            <h3>请在待监控服务器上执行安装探针命令</h3>
+            <h3>使用受控离线安装包部署只读探针（内网安全模式）</h3>
           </div>
-          <p className="text-xs text-muted-foreground">
-            请以 root 权限在目标 Linux 服务器上执行以下命令（安装脚本将自动创建禁止交互式登录的专属 <code className="px-1.5 py-0.5 rounded bg-muted font-mono text-emerald-400">monitor</code> 隔离系统用户，并通过其个人 crontab 进行数据采集与上报，确保底层系统安全）。
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            为符合内网安全基线，已停用 <code className="font-mono">curl -k | bash</code> 明文管道安装。请下载包含该节点专属凭据与主控专用 CA 证书的安装包，通过企业受信运维渠道分发到目标机。
           </p>
-
-          <div className="relative">
-            <pre className="bg-zinc-950 dark:bg-zinc-950 bg-slate-900 border border-border rounded-lg p-4 font-mono text-xs text-emerald-400 overflow-x-auto selection:bg-emerald-500/20">
-              {installCmd}
-            </pre>
-            <button
-              onClick={() => copyScript(installCmd)}
-              className="absolute right-3 top-3 px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-white border border-zinc-700 text-xs flex items-center gap-1.5 font-medium transition cursor-pointer shadow-sm active:scale-95"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? '已复制！' : '复制命令'}
-            </button>
+          <div className="p-4 rounded-lg bg-slate-900 border border-border text-xs text-zinc-200 font-mono space-y-1.5">
+            <div>1. 解压安装包 zip</div>
+            <div>2. 独立渠道核对包内 CA 的 SHA256 指纹</div>
+            <div>3. 以 root 执行包内 README 提供的 bash install.sh --endpoint ... 命令</div>
           </div>
+          <button
+            onClick={async () => {
+              try { await downloadAgentPackage(data.route_id || id, `serverwatch-agent-${id}.zip`) } catch (e) { alert('下载安装包失败：需要管理员权限且主控证书已就绪') }
+            }}
+            className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition"
+          >
+            下载只读探针离线安装包（ZIP）
+          </button>
         </div>
       ) : (
         /* 已安装探针：硬件概况 + 时间选择器 + 5 大时序折线图 + 进程榜单 */

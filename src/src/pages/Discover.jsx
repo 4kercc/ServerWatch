@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { downloadCaBundle } from '../lib/download'
 import http from '../lib/http'
 import { cn, formatByte, formatDateTime } from '../lib/utils'
 import { CountryFlag } from '../components/CountryFlag'
@@ -65,20 +66,8 @@ export default function Discover() {
   const pollRef = useRef(null)
   const { copiedKey, copy } = useCopy()
 
-  // 根据运行用户 / sudo 选项动态生成安装命令
-  const installCommand = (() => {
-    if (!info) return '-'
-    const base = info.install_url
-      ? `wget --no-check-certificate -T 30 -t 1 -qO- ${info.install_url} | bash`
-      : (info.install_command || '-')
-    if (!info.install_url) return base
-    const args = []
-    const user = agentUser.trim()
-    if (user) args.push(`--user ${user}`)
-    if (agentSudo) args.push('--sudo')
-    if (agentIntranet) args.push('--skip-meta')
-    return args.length ? `${base} -s -- ${args.join(' ')}` : base
-  })()
+  // 第一阶段只读安全模式：统一使用离线 CA 信任包，不再生成管道命令或 sudo 配置引导
+  const installCommand = '请下载「只读探针与 CA 信任包」，分发到目标机执行包内 install.sh'
 
   const fetchData = async () => {
     try {
@@ -308,57 +297,16 @@ export default function Discover() {
 
         {/* 批量安装命令 */}
         <div className="space-y-1.5">
-          <label className="text-xs font-semibold text-foreground">批量嗅探安装命令 (在任意多台目标服务器以 root 执行，无需预先创建节点)</label>
+          <label className="text-xs font-semibold text-foreground">只读探针与主控 CA 信任包（第一阶段内网安全安装方式）</label>
 
-          {/* 探针运行用户与 sudo 权限配置 */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-1">
-            <div className="space-y-1.5">
-              <label className="text-[11px] font-medium text-muted-foreground">探针运行用户 (留空使用内置 monitor)</label>
-              <input
-                type="text"
-                value={agentUser}
-                onChange={(e) => setAgentUser(e.target.value)}
-                placeholder="例如：debian（root 登录被禁用时填写已有 sudo 用户）"
-                className="w-full px-3 py-1.5 text-xs bg-background border border-border rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-primary"
-              />
-              <label className="flex items-center gap-2 text-[11px] text-muted-foreground cursor-pointer select-none pt-0.5">
-                <input
-                  type="checkbox"
-                  checked={agentIntranet}
-                  onChange={(e) => setAgentIntranet(e.target.checked)}
-                  className="accent-primary"
-                />
-                内网模式（跳过外网 IP/归属查询，安装更快）
-              </label>
-            </div>
-            <label className="flex items-start gap-2 text-[11px] text-muted-foreground cursor-pointer select-none sm:pt-6">
-              <input
-                type="checkbox"
-                checked={agentSudo}
-                onChange={(e) => setAgentSudo(e.target.checked)}
-                className="accent-primary mt-0.5"
-              />
-              <span>
-                启用 sudo 任务模式（探针下发的命令/文件操作以 <code className="font-mono">sudo -n</code> 执行，即获得 root 权限；需该用户已配置 NOPASSWD）
-              </span>
-            </label>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <code className="flex-1 px-3 py-2.5 text-xs bg-background border border-border rounded-lg font-mono text-emerald-600 dark:text-emerald-400 truncate select-all">
-              {installCommand}
-            </code>
-            <button
-              onClick={() => copy(installCommand, 'install')}
-              className="flex items-center justify-center h-9 w-9 rounded-lg border border-border bg-muted/40 hover:bg-muted transition flex-shrink-0 cursor-pointer"
-            >
-              {copiedKey === 'install' ? <Check className="h-4 w-4 text-emerald-500" /> : <ClipboardPaste className="h-4 w-4 text-muted-foreground" />}
-            </button>
-          </div>
-          <p className="text-[11px] text-muted-foreground leading-relaxed">
-            若目标机禁用了 root 登录：填写已有用户（如 <code className="font-mono">debian</code>）并勾选 sudo，安装脚本会为该用户配置独立 crontab 与 sudo 任务标记；
-            需提前配置免密 sudo：<code className="font-mono">echo 'debian ALL=(ALL) NOPASSWD:ALL' &gt; /etc/sudoers.d/serverwatch &amp;&amp; chmod 440 /etc/sudoers.d/serverwatch</code>。
-          </p>
+          <button
+            onClick={async () => {
+              try { await downloadCaBundle() } catch (e) { alert('下载失败，请确认已登录且主控已签发证书') }
+            }}
+            className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition"
+          >
+            下载只读探针与主控 CA 信任包（不含节点令牌）
+          </button>
           <div className="flex items-start gap-1.5 pt-1">
             <Terminal className="h-3.5 w-3.5 text-muted-foreground mt-0.5 flex-shrink-0" />
             <p className="text-[11px] text-muted-foreground leading-relaxed">

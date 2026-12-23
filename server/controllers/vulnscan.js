@@ -351,15 +351,12 @@ async function runNodeHostScan(node, reportId) {
   const label = node.label || node.hostname || node.ip || ('节点 ' + node.id)
   const entry = { host: node.ip || '', label, status: 'error', transport: '', error: '', report: null }
   const hasSsh = Boolean(node.ssh_password || node.ssh_key)
-  const agentVersion = parseInt((node.snapshot || {}).agent_version, 10) || 0
-
-  if (!hasSsh && agentVersion < 2) {
+  if (!hasSsh) {
     entry.status = 'skipped'
-    entry.error = '未配置 SSH 凭据，且探针版本低于 v2，无法在节点本机执行扫描'
+    entry.error = 'Agent 为只读监控模式，节点本机扫描需配置 SSH 凭据'
     return entry
   }
-
-  const transport = hasSsh ? 'ssh' : 'agent'
+  const transport = 'ssh'
   entry.transport = transport
   const probeCmd = `if [ -x ${HOST_SCAN_BIN} ] && ${HOST_SCAN_BIN} --version >/dev/null 2>&1; then echo __SW_SBSCAN_READY__; else uname -m; fi`
 
@@ -460,13 +457,13 @@ async function collectHostScans(reportId, targets, nodes, options) {
   for (const node of matched) {
     const hasSsh = Boolean(node.ssh_password || node.ssh_key)
     const agentVersion = parseInt((node.snapshot || {}).agent_version, 10) || 0
-    if (!hasSsh && agentVersion < 2) {
+    if (!hasSsh) {
       entries.push({
         host: node.ip || '',
         label: node.label || node.hostname || node.ip || ('节点 ' + node.id),
         status: 'skipped',
         transport: '',
-        error: '未配置 SSH 凭据，且探针版本低于 v2',
+        error: 'Agent 只读模式未配置 SSH 凭据',
         report: null
       })
     } else {

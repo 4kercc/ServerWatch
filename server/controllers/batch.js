@@ -166,51 +166,9 @@ function failedResult(error) {
 
 // 创建探针任务并等待其执行完成 (轮询内存数据库，SSE 侧逐台实时回传)
 function createAgentTaskHandle(node, taskSpec, timeoutSec, batchId, waitCapSec) {
-  let cancelled = false
-  let taskId = 0
-
-  const promise = (async () => {
-    taskId = await taskService.createTask({
-      batchId,
-      nodeId: node.id,
-      type: taskSpec.type,
-      payload: taskSpec.payload
-    })
-    if (!taskId) return failedResult('任务入队失败')
-
-    const waitMs = (waitCapSec > 0 ? waitCapSec : 3600) * 1000 + 120 * 1000
-    const deadline = Date.now() + waitMs
-
-    while (!cancelled && Date.now() < deadline) {
-      await sleep(TASK_POLL_INTERVAL)
-      const task = await taskService.getTask(taskId)
-      if (!task) break
-      if (['success', 'error', 'timeout', 'cancelled'].includes(task.status)) {
-        return {
-          status: task.status,
-          output: task.output,
-          error: task.error,
-          duration_ms: Math.max(0, (task.finished_at || Date.now()) - (task.started_at || task.created_at))
-        }
-      }
-    }
-
-    if (cancelled) {
-      await taskService.completeTask(taskId, 'cancelled', '', '任务已被手动中断')
-      return { status: 'cancelled', output: '', error: '任务已被手动中断', duration_ms: 0 }
-    }
-
-    const msg = '等待探针执行超时（探针可能离线或任务积压）'
-    await taskService.completeTask(taskId, 'timeout', '', msg)
-    return { status: 'timeout', output: '', error: msg, duration_ms: 0 }
-  })()
-
   return {
-    promise,
-    cancel: (reason) => {
-      cancelled = true
-      if (taskId) taskService.completeTask(taskId, 'cancelled', '', reason || '任务已被手动中断')
-    }
+    promise: Promise.resolve({ status: 'error', output: '', error: 'Agent 只读模式禁止下发任务', duration_ms: 0 }),
+    cancel: () => {}
   }
 }
 
@@ -575,6 +533,11 @@ function makeUploadFactory(req, transport, batchId) {
   }
 }
 
+function scopeHashOfIds(ids, extra = '') {
+  const norm = [...new Set((ids || []).map((x) => String(x)))].sort().join(',')
+  return commandGuard.hashText(norm + '|' + extra)
+}
+
 module.exports = {
   // 高危命令拦截配置读取（返回内置黑名单清单供前端展示）
   async guardSettings(ctx) {
@@ -641,20 +604,39 @@ module.exports = {
   async issueConfirm(ctx) {
     const body = ctx.request.body || {}
     const command = String(body.command || '')
-    if (!command) {
+    const action = String(body.action || 'exec')
+    const ids = Array.isArray(body.target_ids) ? body.target_ids : (Array.isArray(body.ids) ? body.ids : [])
+    if (!command || !ids.length) {
       ctx.status = 400
-      ctx.body = { status: 400, message: '缺少命令内容' }
+      ctx.body = { status: 400, message: '确认签发必须同时提供完整命令与目标服务器列表' }
       return
     }
-    const token = commandGuard.issueConfirmToken(command, (ctx.authData && ctx.authData.account) || 'admin')
+    const inspect = commandGuard.inspectCommand(command)
+    if (!inspect.blocked) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '该命令未命中高危规则，无需签发确认令牌' }
+      return
+    }
+    const extra = body.scope_extra || ''
+    const expectedSh = scopeHashOfIds(ids, extra)
+    if (body.scope_hash && body.scope_hash !== expectedSh) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '范围摘要不一致，请重新发起请求' }
+      return
+    }
+    const token = commandGuard.issueChallenge({
+      account: (ctx.authData && ctx.authData.account) || 'admin',
+      scopeHash: expectedSh,
+      action,
+      contentHash: commandGuard.hashText(command)
+    }).token
     ctx.body = { status: 0, message: '', data: { confirm_token: token } }
   },
   // 同步批量下发：等待所有目标机返回后一次性给出汇总结果 (适合 curl / 脚本调用)
   async exec(ctx) {
     const { ids, command, timeout, transport } = normalizeRequest(ctx.request.body)
     if (!validateTargets(ctx, ids) || !validateCommand(ctx, command)) return
-    const bodyGuardToken = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
-    if (!commandGuard.guardOrReject(ctx, command, bodyGuardToken)) return
+    if (!commandGuard.guardOrReject(ctx, command, { scopeHash: scopeHashOfIds(ids), action: 'exec' })) return
 
     const nodes = await resolveNodes(ids)
     if (!nodes.length) {
@@ -677,8 +659,7 @@ module.exports = {
   async execStream(ctx) {
     const { ids, command, timeout, transport } = normalizeRequest(ctx.request.body)
     if (!validateTargets(ctx, ids) || !validateCommand(ctx, command)) return
-    const bodyGuardToken = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
-    if (!commandGuard.guardOrReject(ctx, command, bodyGuardToken)) return
+    if (!commandGuard.guardOrReject(ctx, command, { scopeHash: scopeHashOfIds(ids), action: 'exec' })) return
 
     const nodes = await resolveNodes(ids)
     if (!nodes.length) {
@@ -712,8 +693,7 @@ module.exports = {
     if (!(await resolveUploadFile(ctx, req, batchId))) return
     if (!validateUpload(ctx, req)) return
     if (req.command) {
-      const ut = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
-      if (!commandGuard.guardOrReject(ctx, req.command, ut)) return
+      if (!commandGuard.guardOrReject(ctx, req.command, { scopeHash: scopeHashOfIds(req.ids, req.remoteDir + '|' + req.filename), scopeExtra: req.remoteDir + '|' + req.filename, action: 'upload' })) return
     }
 
     const { results, success, error } = await runBatch(nodes, makeUploadFactory(req, req.transport, batchId))
@@ -741,8 +721,7 @@ module.exports = {
     if (!(await resolveUploadFile(ctx, req, batchId))) return
     if (!validateUpload(ctx, req)) return
     if (req.command) {
-      const ut = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
-      if (!commandGuard.guardOrReject(ctx, req.command, ut)) return
+      if (!commandGuard.guardOrReject(ctx, req.command, { scopeHash: scopeHashOfIds(req.ids, req.remoteDir + '|' + req.filename), action: 'upload' })) return
     }
 
     await streamOperation(

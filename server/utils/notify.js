@@ -3,6 +3,7 @@ const http = require('http')
 const nodemailer = require('nodemailer')
 const config = require('../config')
 const service = require('../models/node')
+const vault = require('./vault')
 
 // 告警节点状态机映射表: node_id -> { fail_count, offline_since, last_state, last_alert_time }
 const nodeAlertStates = new Map()
@@ -78,7 +79,8 @@ async function sendSmtp(options, subject, htmlContent) {
         pass: pass.trim()
       },
       tls: {
-        rejectUnauthorized: false
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.2'
       },
       connectionTimeout: 10000
     })
@@ -99,7 +101,12 @@ async function sendSmtp(options, subject, htmlContent) {
 // 统一分发告警消息
 async function broadcastAlert(subject, contentObj) {
   const cfg = config.data()
-  const alertCfg = cfg.alert || {}
+  const rawAlert = cfg.alert || {}
+  const alertCfg = Object.assign({}, rawAlert)
+  try {
+    if (alertCfg.smtp_pass) alertCfg.smtp_pass = vault.decryptSecret(alertCfg.smtp_pass, 'alert:smtp_pass')
+    if (alertCfg.tg_token) alertCfg.tg_token = vault.decryptSecret(alertCfg.tg_token, 'alert:tg_token')
+  } catch (e) {}
 
   // 1. Telegram 推送
   if (alertCfg.tg_enabled && alertCfg.tg_token && alertCfg.tg_chat_id) {

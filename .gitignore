@@ -43,3 +43,10 @@ reports/
 
 # Vulnerability scan reports
 vuln_reports/
+
+# Local project notes (may contain internal deployment info)
+project.md
+packages/
+server/packages/
+secrets/
+server/secrets/

@@ -2,40 +2,55 @@ const crypto = require('crypto')
 const { Client } = require('ssh2')
 const { WebSocketServer } = require('ws')
 const nodeService = require('../models/node')
-const taskService = require('../models/task')
-const agentPty = require('./agent_pty')
-const { safeOrigin } = require('./origin')
+const vault = require('./vault')
+const config = require('../config')
 
-const TICKET_TTL_MS = 60 * 1000
+const TICKET_TTL_MS = 30 * 1000 // 票据 30 秒一次性有效
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000
 const MAX_SESSION_MS = 2 * 60 * 60 * 1000
-const AGENT_EXEC_TIMEOUT = 60
 
 const tickets = new Map()
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const activeClients = new Set()
 
 let wss = null
 
-function detectCapability(node) {
-  const hasSsh = Boolean(node.ssh_password || node.ssh_key)
-  const ver = parseInt((node.snapshot || {}).agent_version, 10) || 0
-  const hasAgent = Boolean(node.installed) && ver >= 2
-  return { hasSsh, hasAgent, ver }
-}
-
 function cleanupTickets() {
   const now = Date.now()
-  for (const [key, val] of tickets) {
-    if (!val || val.expires < now) tickets.delete(key)
+  for (const [k, v] of tickets) {
+    if (!v || v.expires < now) tickets.delete(k)
   }
 }
 
-// 管理员申请一次性终端连接票据（WebSocket 无法携带 Authorization 头）
+// 改密/密钥轮换时调用：清空全部票据并关闭所有活动连接
+function revokeAll() {
+  tickets.clear()
+  for (const ws of activeClients) {
+    try {
+      ws.send(JSON.stringify({ type: 'error', message: '安全策略已变更，会话已强制撤销' }))
+      ws.close(4401, 'revoked')
+    } catch (e) {}
+  }
+  activeClients.clear()
+}
+
 async function createTicket(ctx) {
+  const cfg = config.data()
+  if (!cfg.security_policy || cfg.security_policy.terminal_allow_ssh !== true) {
+    ctx.status = 403
+    ctx.body = { status: 403, message: '远程交互终端当前已被安全策略禁用' }
+    return
+  }
+
   const body = ctx.request.body || {}
   const nodeId = body.node_id || body.nodeId
-  const rawMode = String(body.mode || 'ssh')
-  const mode = ['ssh', 'agent', 'pty'].includes(rawMode) ? rawMode : 'ssh'
+  const mode = body.mode === 'ssh' ? 'ssh' : 'agent'
+
+  // Agent 命令控制台、Agent PTY 在第一阶段全部禁用
+  if (mode !== 'ssh') {
+    ctx.status = 403
+    ctx.body = { status: 403, message: 'Agent 通道当前为只读监控模式，远程命令控制台与 PTY 已禁用' }
+    return
+  }
 
   const node = await nodeService.getNodeMetaById(nodeId)
   if (!node) {
@@ -43,29 +58,29 @@ async function createTicket(ctx) {
     ctx.body = { status: 404, message: '节点不存在' }
     return
   }
-
-  const cap = detectCapability(node)
-  if (mode === 'ssh' && !cap.hasSsh) {
+  if (!node.ssh_password && !node.ssh_key) {
     ctx.status = 400
     ctx.body = { status: 400, message: '该节点未配置 SSH 凭据，无法使用 SSH 终端' }
-    return
-  }
-  if ((mode === 'agent' || mode === 'pty') && !cap.hasAgent) {
-    ctx.status = 400
-    ctx.body = { status: 400, message: '该节点探针版本过低或未安装（需探针 v2+），无法使用探针通道' }
     return
   }
 
   cleanupTickets()
   const ticket = crypto.randomBytes(24).toString('hex')
-  tickets.set(ticket, { nodeId: node.id, mode, origin: safeOrigin(ctx), expires: Date.now() + TICKET_TTL_MS })
+  tickets.set(ticket, {
+    nodeId: node.id,
+    mode: 'ssh',
+    account: ctx.authData && ctx.authData.account,
+    jti: ctx.authData && ctx.authData.jti,
+    exp: ctx.authData && ctx.authData.exp,
+    expires: Date.now() + TICKET_TTL_MS
+  })
 
   ctx.body = {
     status: 0,
     message: '',
     data: {
       ticket,
-      mode,
+      mode: 'ssh',
       node: { id: node.index_id || node.id, label: node.label || '', ip: node.ip || '' }
     }
   }
@@ -77,27 +92,38 @@ function send(ws, payload) {
   }
 }
 
+function resolvePlainAuth(node) {
+  const dec = (v, field) => {
+    if (!v) return ''
+    const str = String(v)
+    if (!vault.isEncrypted(str)) return str
+    return vault.decryptSecret(str, 'node:' + node.id + ':' + field)
+  }
+  return { pass: dec(node.ssh_password, 'ssh_password'), key: dec(node.ssh_key, 'ssh_key') }
+}
+
 function setupCommon(ws) {
+  activeClients.add(ws)
   ws.isAlive = true
   ws.on('pong', () => { ws.isAlive = true })
 
   let idleTimer = null
   let maxTimer = null
-
   const closeAll = () => {
     if (idleTimer) clearTimeout(idleTimer)
     if (maxTimer) clearTimeout(maxTimer)
+    activeClients.delete(ws)
   }
   const resetIdle = () => {
     if (idleTimer) clearTimeout(idleTimer)
     idleTimer = setTimeout(() => {
-      send(ws, { type: 'error', message: '会话空闲超时，已自动断开' })
+      send(ws, { type: 'error', message: '终端会话空闲超时，已自动断开' })
       try { ws.close(4000, 'idle timeout') } catch (e) {}
     }, IDLE_TIMEOUT_MS)
   }
   resetIdle()
   maxTimer = setTimeout(() => {
-    send(ws, { type: 'error', message: '会话已达到 2 小时上限，已自动断开' })
+    send(ws, { type: 'error', message: '终端会话已达到 2 小时上限，已自动断开' })
     try { ws.close(4001, 'max session') } catch (e) {}
   }, MAX_SESSION_MS)
 
@@ -105,19 +131,25 @@ function setupCommon(ws) {
   return { resetIdle, closeAll }
 }
 
-function startSshSession(ws, node, common) {
+function startSshSession(ws, node, common, authExpSec) {
   const client = new Client()
   let stream = null
   let finished = false
 
+  const loginLeftMs = authExpSec ? (authExpSec * 1000 - Date.now()) : MAX_SESSION_MS
+  const authTimer = setTimeout(() => {
+    send(ws, { type: 'error', message: '登录会话到期，终端已断开，请重新登录' })
+    try { ws.close(4401, 'login expired') } catch (e) {}
+  }, Math.max(1000, Math.min(loginLeftMs, MAX_SESSION_MS)))
+
   const cleanup = () => {
+    clearTimeout(authTimer)
     if (finished) return
     finished = true
     try { if (stream) stream.close() } catch (e) {}
     try { client.end() } catch (e) {}
     common.closeAll()
   }
-
   ws.on('close', cleanup)
 
   client.on('ready', () => {
@@ -129,14 +161,9 @@ function startSshSession(ws, node, common) {
       }
       stream = s
       send(ws, { type: 'ready', mode: 'ssh', node: node.label, ip: node.ip })
-
       s.on('data', (d) => send(ws, { type: 'output', data: d.toString('utf8') }))
       if (s.stderr) s.stderr.on('data', (d) => send(ws, { type: 'output', data: d.toString('utf8') }))
-      s.on('close', () => {
-        send(ws, { type: 'exit' })
-        try { ws.close() } catch (e) {}
-        cleanup()
-      })
+      s.on('close', () => { send(ws, { type: 'exit' }); try { ws.close() } catch (e) {} cleanup() })
 
       ws.on('message', (raw) => {
         common.resetIdle()
@@ -153,156 +180,66 @@ function startSshSession(ws, node, common) {
     })
   })
 
-  client.on('error', (err) => {
-    send(ws, { type: 'error', message: 'SSH 连接失败: ' + err.message })
-    try { ws.close() } catch (e) {}
-    cleanup()
-  })
-
-  client.on('close', () => {
-    if (!finished) {
-      send(ws, { type: 'exit' })
-      try { ws.close() } catch (e) {}
-      cleanup()
-    }
-  })
-
-  const conn = {
-    host: node.ip,
-    port: node.ssh_port || 22,
-    username: node.ssh_user || 'root',
-    readyTimeout: 15000,
-    keepaliveInterval: 10000,
-    keepaliveCountMax: 3
-  }
-  if (node.ssh_password) conn.password = node.ssh_password
-  else conn.privateKey = node.ssh_key
+  client.on('error', (err) => { send(ws, { type: 'error', message: 'SSH 连接失败: ' + err.message }); cleanup() })
+  client.on('close', () => { if (!finished) send(ws, { type: 'exit' }); cleanup() })
 
   try {
+    const auth = resolvePlainAuth(node)
+    const conn = {
+      host: node.ip,
+      port: node.ssh_port || 22,
+      username: node.ssh_user || 'root',
+      readyTimeout: 15000,
+      keepaliveInterval: 10000,
+      keepaliveCountMax: 3
+    }
+    if (auth.pass) conn.password = auth.pass
+    else conn.privateKey = auth.key
     client.connect(conn)
   } catch (e) {
     send(ws, { type: 'error', message: 'SSH 连接异常: ' + e.message })
-    try { ws.close() } catch (err) {}
     cleanup()
   }
-}
-
-function startAgentSession(ws, node, common) {
-  let busy = false
-  let currentTaskId = 0
-
-  send(ws, { type: 'ready', mode: 'agent', node: node.label, ip: node.ip })
-
-  ws.on('close', () => {
-    if (currentTaskId) {
-      taskService.completeTask(currentTaskId, 'cancelled', '', '终端会话已关闭').catch(() => {})
-    }
-  })
-
-  ws.on('message', async (raw) => {
-    common.resetIdle()
-    let msg
-    try { msg = JSON.parse(String(raw)) } catch (e) { return }
-
-    if (msg.type === 'resize') return
-    if (msg.type !== 'exec') return
-    if (busy) {
-      send(ws, { type: 'result', status: 'error', output: '', error: '上一条命令仍在执行，请稍候', duration_ms: 0 })
-      return
-    }
-
-    const command = String(msg.command || '').trim()
-    if (!command) return
-    const timeoutSec = Math.max(1, Math.min(300, parseInt(msg.timeout, 10) || AGENT_EXEC_TIMEOUT))
-    busy = true
-    send(ws, { type: 'busy' })
-
-    const startedAt = Date.now()
-    try {
-      currentTaskId = await taskService.createTask({
-        batchId: 'term_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex'),
-        nodeId: node.id,
-        type: 'exec',
-        payload: { command, timeout: timeoutSec }
-      })
-      if (!currentTaskId) {
-        send(ws, { type: 'result', status: 'error', output: '', error: '任务入队失败', duration_ms: 0 })
-        return
-      }
-      const deadline = Date.now() + (timeoutSec + 90) * 1000
-      while (Date.now() < deadline) {
-        await sleep(1000)
-        const task = await taskService.getTask(currentTaskId)
-        if (!task) break
-        if (['success', 'error', 'timeout', 'cancelled'].includes(task.status)) {
-          send(ws, {
-            type: 'result',
-            status: task.status,
-            output: task.output || '',
-            error: task.error || '',
-            duration_ms: Date.now() - startedAt
-          })
-          return
-        }
-      }
-      await taskService.completeTask(currentTaskId, 'timeout', '', '等待探针执行超时')
-      send(ws, { type: 'result', status: 'timeout', output: '', error: '等待探针执行超时（探针可能离线）', duration_ms: Date.now() - startedAt })
-    } catch (e) {
-      send(ws, { type: 'result', status: 'error', output: '', error: e.message || '执行异常', duration_ms: Date.now() - startedAt })
-    } finally {
-      busy = false
-      currentTaskId = 0
-    }
-  })
 }
 
 async function handleConnection(ws, info) {
   const common = setupCommon(ws)
-  const node = await nodeService.getNodeMetaById(info.nodeId)
-  if (!node) {
-    send(ws, { type: 'error', message: '节点不存在或已被删除' })
-    try { ws.close() } catch (e) {}
+  if (info.mode !== 'ssh') {
+    send(ws, { type: 'error', message: 'Agent 远程终端已禁用（第一阶段只读监控）' })
+    try { ws.close(4403, 'readonly') } catch (e) {}
     return
   }
-
-  if (info.mode === 'pty') {
-    // Agent 长连接 PTY：目标机 python3 桥接脚本主动回连面板建立长连接，支持 vim/top 等交互程序
-    const ptySession = await agentPty.startPtySession(node, info.origin || 'http://127.0.0.1')
-    agentPty.attachBrowser(ws, ptySession, common)
-    ws.on('message', (raw) => {
-      try {
-        const msg = JSON.parse(String(raw))
-        if (msg.type === 'fallback_console') {
-          agentPty.detachBrowser(ws, ptySession)
-          startAgentSession(ws, node, common)
-        }
-      } catch (e) {}
-    })
-  } else if (info.mode === 'agent') {
-    startAgentSession(ws, node, common)
-  } else {
-    startSshSession(ws, node, common)
-  }
+  const node = await nodeService.getNodeMetaById(info.nodeId)
+  if (!node) { send(ws, { type: 'error', message: '节点不存在' }); try { ws.close() } catch (e) {} return }
+  startSshSession(ws, node, common, info.exp)
 }
 
-// 将 WebSocket 终端挂载到现有 HTTP/HTTPS server 上
 function attach(server) {
-  if (server && !server.__swPtyAttached) { server.__swPtyAttached = true; agentPty.attachToServer(server) }
   if (!server || wss) return
-  wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 })
+  wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 })
 
   server.on('upgrade', (req, socket, head) => {
     let url
+    try { url = new URL(req.url, 'http://localhost') } catch (e) { socket.destroy(); return }
+    if (url.pathname !== '/api/terminal/ws') return
+
+    // Origin 严格同源校验
+    const origin = String(req.headers.origin || '')
+    let originOk = false
     try {
-      url = new URL(req.url, 'http://localhost')
-    } catch (e) {
+      const cfg = config.data()
+      const u = new URL(origin)
+      originOk = u.protocol === 'https:' && (origin === cfg.public_url || u.host === String(req.headers.host || ''))
+    } catch (e) {}
+    if (!originOk) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+      socket.destroy()
       return
     }
-    if (url.pathname !== '/api/terminal/ws') return
 
     const ticket = url.searchParams.get('ticket') || ''
     const info = tickets.get(ticket)
-    if (!info || info.expires < Date.now()) {
+    if (!info || info.expires < Date.now() || (info.exp && info.exp * 1000 < Date.now())) {
       tickets.delete(ticket)
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
       socket.destroy()
@@ -318,7 +255,6 @@ function attach(server) {
     })
   })
 
-  // 心跳与票据清理
   setInterval(() => {
     cleanupTickets()
     if (!wss) return
@@ -327,7 +263,7 @@ function attach(server) {
       ws.isAlive = false
       try { ws.ping() } catch (e) {}
     })
-  }, 30000)
+  }, 30000).unref()
 }
 
-module.exports = { attach, createTicket }
+module.exports = { attach, createTicket, revokeAll }

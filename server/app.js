@@ -4,151 +4,153 @@ require('any-promise/register')('global.Promise', { Promise: global.Promise })
 const Koa = require('koa')
 const json = require('koa-json')
 const bodyparser = require('koa-bodyparser')
-const os = require('os')
-const fs = require('fs')
 const path = require('path')
-
 const serviceManager = require('./utils/service')
 const config = require('./config')
 const routers = require('./routers/index')
-const cors = require('@koa/cors')
 const staticData = require('./static_assets')
 const staticAssets = staticData.assets || {}
 
-// CLI 命令行参数路由分发 (过滤掉 --daemon 等内部标记)
 const rawArgs = process.argv.slice(2)
 const isDaemon = process.env.SERVERWATCH_DAEMON === '1' || rawArgs.includes('--daemon') || rawArgs.includes('-d')
 const args = rawArgs.filter(a => !a.startsWith('--') && !a.startsWith('-'))
 const command = args[0] ? args[0].toLowerCase() : ''
 
-if (!isDaemon && command === 'ssl') {
-  const domain = args[1]
-  const action = args[2] || 'start'
-  serviceManager.handleSsl(domain, action).then(() => {
-    process.exit(0)
-  }).catch((err) => {
-    console.error('[-] SSL 执行异常:', err)
-    process.exit(1)
-  })
-} else if (!isDaemon && ['start', 'stop', 'restart', 'status', 'enable', 'disable', 'help', '-h', '--help'].includes(command)) {
-  switch (command) {
-    case 'start':
-      serviceManager.start()
-      break
-    case 'stop':
-      serviceManager.stop()
-      break
-    case 'restart':
-      serviceManager.restart()
-      break
-    case 'status':
-      serviceManager.status()
-      break
-    case 'enable':
-      serviceManager.enable()
-      break
-    case 'disable':
-      serviceManager.disable()
-      break
-    case 'help':
-    default:
-      serviceManager.help()
-      break
-  }
-  process.exit(0)
-} else {
-  // 正常启动 Web 服务应用 (command 为空或 'run' 或 --daemon 子进程)
+async function bootstrapWeb() {
   const app = new Koa()
 
-  // 1. 全局 HTTP 安全防护 Header 中间件 (防点击劫持、防 MIME 嗅探、防 XSS 攻击)
+  // 安全响应头（严格策略，禁止跨域凭证与危险来源嵌入）
   app.use(async (ctx, next) => {
     ctx.set('X-Content-Type-Options', 'nosniff')
-    ctx.set('X-Frame-Options', 'SAMEORIGIN')
-    ctx.set('X-XSS-Protection', '1; mode=block')
-    ctx.set('Referrer-Policy', 'strict-origin-when-cross-origin')
+    ctx.set('X-Frame-Options', 'DENY')
+    ctx.set('Referrer-Policy', 'no-referrer')
+    ctx.set('Permissions-Policy', 'geolocation=(), microphone=(), camera=()')
+    ctx.set('Cross-Origin-Resource-Policy', 'same-origin')
     await next()
   })
 
-  // 2. 自定义优雅错误捕获
   app.use(async (ctx, next) => {
     try {
       await next()
     } catch (err) {
-      ctx.status = err.status || 500
-      ctx.body = {
-        status: ctx.status,
-        message: err.message || 'Internal Server Error'
-      }
-      console.error('[Server Error]', err)
+      // 仅记录错误类型和消息，绝不打印请求体、密码、私钥或 Authorization 头
+      const status = Number.isInteger(err.status) ? err.status : 500
+      ctx.status = status
+      ctx.body = { status, message: status < 500 ? (err.message || '请求错误') : '服务器内部处理错误' }
+      if (status >= 500) console.error('[Server Error]', err.message)
     }
   })
 
-  app.use(cors())
-
-  // middlewares
+  // 内网同源访问：不开启 CORS（拒绝任何第三方跨站脚本调用管理接口）
   app.use(bodyparser({
-    enableTypes:['json', 'form', 'text'],
-    // 文件批量下发通过 base64 JSON 传输（≤32MB 原始文件），需同步放宽解析上限
-    jsonLimit: '64mb',
-    formLimit: '64mb',
-    textLimit: '64mb'
+    enableTypes: ['json', 'form', 'text'],
+    jsonLimit: '16mb',
+    formLimit: '16mb',
+    textLimit: '16mb'
   }))
 
   app.use(json())
 
-  // 100% 内存内嵌静态资源服务（绝无 404，不依赖任何外部文件系统）
+  // 禁止将带凭据的 URL 写入访问日志，限制日志中间件不记录敏感内容
   app.use(async (ctx, next) => {
-    if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
-      return next()
+    const start = Date.now()
+    try { await next() } finally {
+      // 只记录路径前缀（剥离查询参数）与方法/耗时
+      const cleanPath = String(ctx.path || '').slice(0, 120)
+      if (ctx.path.startsWith('/client') || ctx.status >= 400) {
+        console.log(`${new Date().toISOString()} ${ctx.method} ${cleanPath} -> ${ctx.status} (${Date.now() - start}ms)`)
+      }
     }
+  })
 
-    // 命中内嵌打包的静态资源（/assets/* 或 favicon 等）
+  // 静态资源内嵌
+  app.use(async (ctx, next) => {
+    if (ctx.method !== 'GET' && ctx.method !== 'HEAD') return next()
     const asset = staticAssets[ctx.path]
     if (asset) {
       ctx.type = asset.type
+      ctx.set('Cache-Control', ctx.path === '/index.html' || ctx.path === '/' ? 'no-store' : 'public, max-age=3600, immutable')
       ctx.body = asset.base64 ? Buffer.from(asset.content, 'base64') : asset.content
       return
     }
-
     await next()
   })
 
-  app.use(routers.routes()).use(routers.allowedMethods())
-
+  // 先完成配置迁移、加密主密钥准备与数据库迁移，最后才开放端口
   config.init(app)
 
-  // 自动发现巡检：启动时与每 10 分钟清理一次超过 7 天未认领的嗅探节点，并自动封禁其来源 IP
-  const discoverService = require('./controllers/discover')
-  discoverService.sweepExpired()
-  setInterval(() => discoverService.sweepExpired(), 10 * 60 * 1000)
+  const sqlite = require('./utils/db/sqlite')
+  await sqlite.init()
 
-  // 上下线告警巡检守护：每 10 秒执行一次防抖心跳检测与告警分发
-  const notifyService = require('./utils/notify')
-  setInterval(() => {
-    notifyService.checkNodesAlert().catch(e => console.error('[Notify Daemon Error]', e))
-  }, 10000)
-
-  // 探针任务通道：启动时与每小时清理过期任务与临时文件
   const taskService = require('./models/task')
-  taskService.cleanup().catch(() => {})
-  setInterval(() => {
-    taskService.cleanup().catch(() => {})
-  }, 60 * 60 * 1000)
+  if (typeof taskService.quarantine === 'function') {
+    await taskService.quarantine()
+  } else {
+    await taskService.cleanup()
+  }
 
-  // 巡检报告：清理中断任务 + 每 30 秒检查一次每日定时巡检
+  app.use(routers.routes()).use(routers.allowedMethods())
+
+  // 启动前清理中断的报告与运行记录，默认任务关闭，杜绝旧任务复活
   const inspectionService = require('./controllers/inspection')
   inspectionService.recover().catch(() => {})
-  setInterval(() => {
-    inspectionService.tickSchedule().catch(e => console.error('[Inspection Scheduler]', e))
-  }, 30 * 1000)
-
-  // 漏洞扫描：清理中断任务 + 每 30 秒检查一次每日定时扫描
   const vulnscanService = require('./controllers/vulnscan')
   vulnscanService.recover().catch(() => {})
   require('./controllers/orchestration').recover().catch(() => {})
-  setInterval(() => {
-    vulnscanService.tickSchedule().catch(e => console.error('[Vulnscan Scheduler]', e))
-  }, 30 * 1000)
 
-  module.exports = app
+  // 最后启动 HTTPS 监听（证书错误会在此直接抛出并拒绝启动）
+  config.start()
+
+  // 周期性维护（仅内存与数据库只读告警维护，无远程命令触发）
+  const discoverService = require('./controllers/discover')
+  discoverService.sweepExpired()
+  setInterval(() => discoverService.sweepExpired().catch(() => {}), 10 * 60 * 1000).unref()
+
+  const notifyService = require('./utils/notify')
+  setInterval(() => {
+    notifyService.checkNodesAlert().catch(() => {})
+  }, 10000).unref()
+
+  setInterval(() => {
+    taskService.cleanup().catch(() => {})
+  }, 60 * 60 * 1000).unref()
+
+  setInterval(() => {
+    inspectionService.tickSchedule().catch(() => {})
+  }, 30 * 1000).unref()
+
+  setInterval(() => {
+    vulnscanService.tickSchedule().catch(() => {})
+  }, 30 * 1000).unref()
+
+  return app
 }
+
+if (command === 'help' || command === '-h' || command === '--help') {
+  serviceManager.help()
+  process.exit(0)
+} else if (['install-service', 'enable', 'disable'].includes(command)) {
+  if (command === 'install-service') serviceManager.installSystemd()
+  else if (command === 'enable') serviceManager.enable()
+  else serviceManager.disable()
+  process.exit(0)
+} else if (['setup-tls', 'setup-ca-bundle', 'reset-admin-password', 'rotate-secrets', 'migrate-data', 'print-mcp-key', 'set-public-url'].includes(command)) {
+  require('./utils/local_admin').runLocalCommand(command, args.slice(1)).then((code) => {
+    process.exit(code == null ? 0 : code)
+  }).catch((e) => {
+    console.error('[-] 管理命令失败:', e.message)
+    process.exit(1)
+  })
+} else if (!isDaemon && ['start', 'stop', 'restart', 'status', 'help'].includes(command)) {
+  serviceManager[command === 'start' || command === 'stop' || command === 'restart' ? command : 'help']()
+  if (command === 'status') serviceManager.status()
+  process.exit(0)
+} else if (require.main === module || typeof process.pkg !== 'undefined') {
+  // 正常 Web 运行（仅直接执行时自动启动；作为模块 require 时不自动监听）
+  bootstrapWeb().catch((e) => {
+    console.error('[-] ServerWatch 启动失败（已拒绝降级为不安全模式）:', e.message)
+    process.exit(1)
+  })
+}
+
+module.exports = { bootstrapWeb }

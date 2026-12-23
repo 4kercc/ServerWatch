@@ -1,3 +1,43 @@
+## 第一阶段内网安全基线（当前默认策略）
+
+> 为了降低内网安全通报与横向凭据风险，当前版本默认按 **Agent 只读监控 + 强制 HTTPS** 运行：
+
+1. **强制 HTTPS**：不支持明文 HTTP 回退；主控使用本机私有 CA 与含 IP SAN 的服务器证书，Agent 只信任该 CA 文件并严格验证证书与 IP。
+2. **Agent 只读**：探针仅采集并加密上报系统指标，不包含 `eval` 脚本执行、未验证自更新、公网地理查询或 sudo 模式。旧探针升级需使用离线安装包通过受信运维渠道分发。
+3. **远程操作走 SSH**：远程命令、文件下发、巡检、漏洞扫描与任务编排不再通过 Agent 下发脚本；仅对已显式配置 SSH 凭据的节点开放（终端同样仅保留 SSH，交互需二次授权）。
+4. **MCP 只读**：仅开放 5 个只读工具（`list_nodes`、`get_node`、`list_inspection_reports`、`list_vulnerability_reports`、`get_report`），命令执行、批量执行与触发扫描/巡检工具全部关闭。
+5. **密码与会话**：管理员密码以 scrypt 哈希存储，登录有效期 **12 小时**（绝对有效期，不滑动续期）；修改密码或轮换密钥立即撤销全部旧会话与终端连接。设置接口不返回密码哈希或签名密钥。
+6. **凭据静态加密**：SSH 密码与私钥使用 AES-256-GCM 加密存储，主密钥独立存放在 `/etc/serverwatch/master.key`（root 拥有，仅服务组可读），与数据库和配置分离。
+7. **非 root 运行**：Linux systemd 以专用无登录用户 `serverwatch` 运行，数据目录 `/var/lib/serverwatch`，启用 `NoNewPrivileges`、`ProtectSystem=strict`、`PrivateTmp` 等系统加固。
+
+### 主控本地离线初始化与运维命令
+
+在已上传二进制的主控上以 **root 本地**执行（所有操作均不访问外部互联网）：
+
+```bash
+# 1. 创建私有 CA、IP 证书与加密主密钥（IP 写实际访问地址，可写多个）
+./serverwatch-linux setup-tls 192.168.1.100 127.0.0.1
+
+# 2. 导出 CA 公证书与 SHA256 指纹（不含私钥），供管理员导入浏览器或分发 Agent 信任
+./serverwatch-linux setup-ca-bundle /root/ca-bundle
+
+# 3. 将旧数据（config.json / serverwatch.db / 报告 / 包库）迁移到独立数据目录
+./serverwatch-linux migrate-data /root --public-url https://192.168.1.100:51221
+
+# 4. 创建专用低权限用户 serverwatch 并安装加固 systemd 服务
+./serverwatch-linux install-service
+systemctl start serverwatch
+
+# 5. 受控密码管理与密钥轮换（不回显到日志、不通过接口明文下发）
+echo '新的强密码至少12位' | ./serverwatch-linux reset-admin-password
+./serverwatch-linux rotate-secrets
+./serverwatch-linux print-mcp-key
+```
+
+Agent 离线安装：管理员登录后，在节点详情页点击「下载离线安装包」，将 ZIP 通过受信渠道发到目标机，核对 CA 指纹后解压运行 `install.sh`。
+
+---
+
 # ServerWatch ⚡
 
 > **现代化、高性能、企业级分布式服务器实时监控与云探针系统**  
@@ -92,9 +132,9 @@ https://github.com/4kercc/ServerWatch/raw/master/assets/demo.mp4
   - 命中高危规则时服务端返回 409 拦截并弹出二次确认框，用户确认后签发一次性令牌（绑定命令内容）才放行执行。
 
 - 🤖 **标准 MCP 服务（供其他 Agent 调用）**：
-  - 内置标准 MCP HTTP 端点 `POST /mcp`（JSON-RPC 2.0），支持 `initialize` / `tools/list` / `tools/call` / `ping`。
-  - 提供工具：`list_nodes`、`get_node`、`exec_command`、`batch_exec`、`run_inspection`、`list_inspection_reports`、`run_vulnerability_scan`、`list_vulnerability_reports`、`get_report`。
-  - 鉴权：`Authorization: Bearer <MCP Key>`（也支持 `X-MCP-Key` 或 `?key=`）；MCP Key 与端点可在「系统配置 → 常规与安全 → MCP 服务」查看/复制。
+  - 内置标准 MCP HTTPS 端点 `POST /mcp`（JSON-RPC 2.0），支持 `initialize` / `tools/list` / `tools/call`。
+  - 第一阶段仅开放只读工具：`list_nodes`、`get_node`、`list_inspection_reports`、`list_vulnerability_reports`、`get_report`。
+  - 鉴权：`Authorization: Bearer <MCP Key>`；Key 仅通过主控本地 root 命令 `./serverwatch-linux print-mcp-key` 查看。
 
 - 🖥️ **Web 终端 (SSH / 探针双模式)**：
   - 巡检面板「节点连接」区可直接打开服务器终端，无需另开 Xshell/SSH 客户端。
@@ -102,8 +142,7 @@ https://github.com/4kercc/ServerWatch/raw/master/assets/demo.mp4
   - **探针模式**：通过探针心跳任务执行命令，保持 `cd` 工作目录；适合没配 SSH 但已装探针的节点（monitor 或 sudo 权限）。
   - WebSocket + xterm.js 实现，一次性票据鉴权，30 分钟空闲 / 2 小时会话上限自动断开。
 
-- 🔒 **一键 Let's Encrypt 域名 SSL 自动化管理**：
-  - 支持 CLI 一键签发 ECC 高性能 SSL 证书（如 `./serverwatch-linux ssl mx.mk start`），自动校验 DNS 解析、自动切换 51221 端口 HTTPS 并配置 60 天静默自动续期。
+- 🔒 **强制 HTTPS 与私有 IP 证书**：默认使用本地私有 CA 签发含 IP SAN 的 ECC 证书，禁用公网 ACME 外联与 HTTP 明文回退。
 
 - 📈 **多维度时序图表与时间跨度分析**：
   - 单机详情页支持 **1小时 / 6小时 / 24小时 / 7天** 自由切换，集成智能降采样平滑渲染。
@@ -194,7 +233,7 @@ ServerWatch 客户端探针为纯原生 Linux Shell 脚本，**无需在被控�
 1. 进入 ServerWatch 控制台，点击 **【新建节点】**。
 2. 复制生成的专属一键安装命令并在目标 Linux 服务器（支持 CentOS、Debian、Ubuntu、Arch 等）上以 `root` 权限执行：
    ```bash
-   wget --no-check-certificate -qO- https://<监控端地址>:51221/client/install/<TOKEN> | bash
+   # 已停用明文管道安装，请使用离线安装包（详情页下载 ZIP）
    ```
 3. **安全隔离机制**：安装脚本将自动创建禁止交互式登录的系统独立用户 `monitor`（`nologin`），并将探针与数据上报限制在 `monitor` 用户独立的 `crontab` 权限沙箱中运行，兼顾一键部署体验与极高系统安全性。
 4. 执行成功后，控制台将在数秒内显示该节点上线。
@@ -207,7 +246,7 @@ ServerWatch 客户端探针为纯原生 Linux Shell 脚本，**无需在被控�
 
 1. 复制页面提供的嗅探批量安装命令（形如下方示例），在任意多台目标服务器上以 `root` 执行：
    ```bash
-   wget --no-check-certificate -qO- http://<监控端地址>:51221/client/install/<嗅探密钥> | bash
+   # 已停用明文管道安装，请使用离线安装包（详情页下载 ZIP）
    ```
 2. 所有执行过命令的服务器将**自动按源 IP 归档**出现在「自动发现中心」列表中，实时显示主机名、操作系统、CPU/内存与推送状态；
 3. 点击 **【认领】** 设置节点名称、地理位置与采集参数：

@@ -118,10 +118,10 @@ export default function ServerRemove() {
             </div>
             <div className="relative">
               <pre className="bg-zinc-950 dark:bg-zinc-950 bg-slate-900 border border-border rounded-lg p-3.5 font-mono text-xs text-zinc-300 overflow-x-auto">
-                {data.uninstall_script || `wget --no-check-certificate -qO- ${window.location.origin}/client/uninstall/${id} | bash`}
+                {"bash uninstall.sh monitor   # 使用离线安装包内的 uninstall.sh 在目标机清理专属定时任务"}
               </pre>
               <button
-                onClick={() => copyScript(data.uninstall_script || `wget --no-check-certificate -qO- ${window.location.origin}/client/uninstall/${id} | bash`)}
+                onClick={() => copyScript("bash uninstall.sh monitor   # 使用离线安装包内的 uninstall.sh 在目标机清理专属定时任务")}
                 className="absolute right-2.5 top-2.5 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-white text-xs flex items-center gap-1 transition cursor-pointer"
               >
                 {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}

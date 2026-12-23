@@ -1,6 +1,22 @@
 const { Client } = require('ssh2')
 const path = require('path')
 const fs = require('fs')
+const vault = require('./vault')
+
+// 仅在建立连接前一刻解密凭据；若值是密文但无法解密，直接报错，禁止把密文当作密码发送
+function resolvePlainAuth(node) {
+  const out = { ssh_password: '', ssh_key: '' }
+  const decrypt = (val, field) => {
+    if (!val) return ''
+    const v = String(val)
+    if (!vault.isEncrypted(v)) return v
+    try { return vault.decryptSecret(v, 'node:' + (node.id || node.node_id || '') + ':' + field) }
+    catch (e) { throw new Error('SSH 凭据解密失败（主密钥不匹配或数据损坏）') }
+  }
+  out.ssh_password = decrypt(node.ssh_password, 'ssh_password')
+  out.ssh_key = decrypt(node.ssh_key, 'ssh_key')
+  return out
+}
 
 // 单机输出上限，防止恶意/异常命令把内存打爆
 const MAX_OUTPUT_CHARS = 256 * 1024
@@ -54,7 +70,8 @@ function execOnNode(node, command, timeoutSec = 10) {
 
     const host = (node.ip || '').trim()
     if (!host) return finish('error', '节点尚未获取 IP，无法 SSH 连接')
-    if (!node.ssh_password && !node.ssh_key) {
+    const auth = resolvePlainAuth(node)
+    if (!auth.ssh_password && !auth.ssh_key) {
       return finish('error', '未配置 SSH 凭据，请先在该节点的编辑页填写密码或私钥')
     }
 
@@ -66,10 +83,10 @@ function execOnNode(node, command, timeoutSec = 10) {
       keepaliveInterval: 5000,
       keepaliveCountMax: 2
     }
-    if (node.ssh_password) {
-      conn.password = node.ssh_password
+    if (auth.ssh_password) {
+      conn.password = auth.ssh_password
     } else {
-      conn.privateKey = node.ssh_key
+      conn.privateKey = auth.ssh_key
     }
 
     client = new Client()
@@ -92,7 +109,7 @@ function execOnNode(node, command, timeoutSec = 10) {
         s.on('error', (e) => finish('error', '命令流异常: ' + e.message))
         s.on('close', (code, signal) => {
           if (finished) return
-          if (code === 0 || code === null || code === undefined) {
+          if (code === 0 && !signal) {
             finish('success', '')
           } else {
             finish('error', `命令退出码 ${code}${signal ? ' (' + signal + ')' : ''}`)
@@ -206,10 +223,11 @@ function uploadToNode(node, options, timeoutSec = 30) {
       keepaliveInterval: 5000,
       keepaliveCountMax: 2
     }
-    if (node.ssh_password) {
-      conn.password = node.ssh_password
+    const auth = resolvePlainAuth(node)
+    if (auth.ssh_password) {
+      conn.password = auth.ssh_password
     } else {
-      conn.privateKey = node.ssh_key
+      conn.privateKey = auth.ssh_key
     }
 
     client = new Client()
@@ -235,8 +253,8 @@ function uploadToNode(node, options, timeoutSec = 30) {
             if (finished) return
             sftp.stat(remotePath, (statErr, stats) => {
               if (finished) return
-              if (statErr) return finish('success', `已上传 → ${remotePath}`)
-              if (stats.size !== expectedSize) {
+              if (statErr) return finish('error', '', '上传后无法读取远端文件状态: ' + statErr.message)
+              if (stats.size !== expectedSize || expectedSize <= 0) {
                 return finish('error', '', `文件大小校验失败: 本地 ${expectedSize} 字节 / 远端 ${stats.size} 字节`)
               }
               finish('success', `已上传 ${expectedSize} 字节 → ${remotePath} (${mode.toString(8).padStart(4, '0')})`)
@@ -344,7 +362,7 @@ function execOnClient(client, command, timeoutSec = 0) {
         s.on('error', (e) => finish('error', '命令流异常: ' + e.message))
         s.on('close', (code, signal) => {
           if (finished) return
-          if (code === 0 || code === null || code === undefined) finish('success', '')
+          if (code === 0 && !signal) finish('success', '')
           else finish('error', `命令退出码 ${code}${signal ? ' (' + signal + ')' : ''}`)
         })
       })
@@ -455,8 +473,9 @@ function createSshSession(node) {
         keepaliveCountMax: 2
       }
       if (!conn.host) return done(false)
-      if (node.ssh_password) conn.password = node.ssh_password
-      else conn.privateKey = node.ssh_key
+      const auth = resolvePlainAuth(node)
+      if (auth.ssh_password) conn.password = auth.ssh_password
+      else conn.privateKey = auth.ssh_key
       client.connect(conn)
     } catch (e) {
       done(false)

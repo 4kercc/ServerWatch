@@ -1,4 +1,11 @@
 const sqlite = require('../utils/db/sqlite')
+const vault = require('../utils/vault')
+
+function encryptNodeSecret(val, aad) {
+  if (!val) return ''
+  const str = String(val)
+  return vault.isEncrypted(str) ? str : vault.encryptSecret(str, aad)
+}
 
 function parseNodeRow(row) {
   if (!row) return null
@@ -85,8 +92,8 @@ const node = {
       data.hostname || '',
       data.ssh_port ? parseInt(data.ssh_port) : 22,
       data.ssh_user || 'root',
-      data.ssh_password || '',
-      data.ssh_key || '',
+      encryptNodeSecret(data.ssh_password, 'node:' + data.id + ':ssh_password'),
+      encryptNodeSecret(data.ssh_key, 'node:' + data.id + ':ssh_key'),
       JSON.stringify(data.snapshot || {}),
       Date.now()
     ]
@@ -268,8 +275,8 @@ const node = {
       merged.hostname || '',
       merged.ssh_port ? parseInt(merged.ssh_port) : 22,
       merged.ssh_user || 'root',
-      merged.ssh_password || '',
-      merged.ssh_key || '',
+      encryptNodeSecret(merged.ssh_password, 'node:' + realId + ':ssh_password'),
+      encryptNodeSecret(merged.ssh_key, 'node:' + realId + ':ssh_key'),
       JSON.stringify(merged.snapshot || {}),
       realId
     ])
@@ -491,6 +498,24 @@ const node = {
     ])
 
     return true
+  }
+}
+
+// 仅在建立真实 SSH 连接时调用：解密不透明凭据；任何失败直接抛出，绝不把密文当密码提交给服务器
+node.decryptSshField = function (encryptedOrPlain, nodeId, field) {
+  if (!encryptedOrPlain) return 
+  return vault.decryptWithFallback(
+    String(encryptedOrPlain),
+    'node:' + nodeId + ':' + field,
+    nodeId ? '' : ''
+  )
+}
+
+node.getPlainSshAuth = function (n) {
+  if (!n) return { ssh_password: '', ssh_key: '' }
+  return {
+    ssh_password: n.ssh_password ? node.decryptSshField(n.ssh_password, n.id, 'ssh_password') : '',
+    ssh_key: n.ssh_key ? node.decryptSshField(n.ssh_key, n.id, 'ssh_key') : ''
   }
 }
 

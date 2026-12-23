@@ -31,8 +31,34 @@ function parseRow(row) {
   }
 }
 
+function agentRemoteExecAllowed() {
+  // 第一阶段只读安全策略：Agent 远程执行任务默认永久关闭（不通过配置文件开启）
+  return false
+}
+
 module.exports = {
+  agentRemoteExecAllowed,
+
+  // 服务启动监听前执行：隔离全部未完成的 Agent 任务（只删临时任务文件，绝不删除 packages/ 包库原件）
+  async quarantine() {
+    await sqlite.init()
+    const now = Date.now()
+    sqlite.execute(
+      "UPDATE node_tasks SET status = 'cancelled', error = '安全策略升级：只读模式下历史未执行任务已隔离，不再下发', finished_at = ? WHERE status IN ('pending', 'running')",
+      [now]
+    )
+    // 仅清理临时 task_files 目录下的文件，包库文件保留
+    const files = sqlite.queryAll('SELECT token, path FROM task_files')
+    for (const f of files) {
+      try {
+        if (f.path && path.resolve(f.path).startsWith(path.resolve(TASK_FILE_DIR) + path.sep)) fs.unlinkSync(f.path)
+      } catch (e) {}
+    }
+    sqlite.execute('DELETE FROM task_files')
+    await sqlite.flushSync()
+  },
   async createTask({ batchId, nodeId, type, payload }) {
+    if (!agentRemoteExecAllowed()) return 0
     await sqlite.init()
     sqlite.execute(
       'INSERT INTO node_tasks (batch_id, node_id, type, payload, status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -44,6 +70,7 @@ module.exports = {
 
   // 原子领取该节点最早的一条待执行任务 (同时把超时未回传的 running 任务重新排队)
   async takePendingTask(nodeId) {
+    if (!agentRemoteExecAllowed()) return null
     await sqlite.init()
     const now = Date.now()
 
@@ -113,6 +140,7 @@ module.exports = {
   },
 
   async createFile({ token, filename, filePath, size, batchId }) {
+    if (!agentRemoteExecAllowed()) return
     await sqlite.init()
     sqlite.execute(
       'INSERT OR REPLACE INTO task_files (token, filename, path, size, batch_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -121,6 +149,7 @@ module.exports = {
   },
 
   async getFile(token) {
+    if (!agentRemoteExecAllowed()) return null
     await sqlite.init()
     const row = sqlite.queryOne('SELECT * FROM task_files WHERE token = ?', [String(token || '')])
     if (!row) return null
@@ -159,7 +188,7 @@ module.exports = {
 
     const files = sqlite.queryAll('SELECT token, path FROM task_files WHERE created_at < ?', [cutoff])
     for (const f of files) {
-      try { if (f.path) fs.unlinkSync(f.path) } catch (e) {}
+      try { if (f.path && path.resolve(f.path).startsWith(path.resolve(TASK_FILE_DIR) + path.sep)) fs.unlinkSync(f.path) } catch (e) {}
     }
     sqlite.execute('DELETE FROM task_files WHERE created_at < ?', [cutoff])
 

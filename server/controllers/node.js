@@ -4,8 +4,8 @@ const shortid = require('shortid')
 const _ = require('../utils/_')
 const { safeOrigin, shq } = require('../utils/origin')
 
-const getShell = (f) => {
-  return 'wget --no-check-certificate -T 30 -t 1 -qO- ' + shq(f) + ' | bash'
+const getShell = () => {
+  return '[只读模式] 请下载受控离线探针安装包：调用 /api/agent/install-package/<节点ID> 获取 ZIP，按包内 README 执行。'
 }
 
 // 访客模式敏感信息脱敏过滤器 (隐藏 IP 末位、掩盖进程详情、彻底抹除未安装脚本信息、隐藏底层对接 Token)
@@ -132,6 +132,11 @@ module.exports = {
   },
 
   async queryLatest(ctx) {
+    if (!ctx.authData && !config.isGuestMode()) {
+      ctx.status = 401
+      ctx.body = { status: 401, message: '访客模式已关闭，请先登录管理员账号' }
+      return
+    }
     let result = {
       status: 0,
       message: '',

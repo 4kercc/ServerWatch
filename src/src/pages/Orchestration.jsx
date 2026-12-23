@@ -34,32 +34,37 @@ function buildYamlFromForm(meta, tasks) {
     if (t.match_by === 'label') lines.push('    match_by: label')
     lines.push('    steps:')
     for (const s of t.steps || []) {
-      if (s.type === 'run') {
-        if (s.name) lines.push(`      - name: ${String(s.name).replace(/"/g, '\\"')}`)
-        const script = String(s.cmd || '').trim()
-        if (script.includes('\n')) {
-          lines.push('        run: |')
-          for (const ln of script.split('\n')) lines.push('          ' + ln)
+      const q = (v) => JSON.stringify(String(v == null ? "" : v))
+      if (s.type === "run") {
+        lines.push(s.name ? "      - name: " + q(s.name) : "      -")
+        const script = String(s.cmd || "").replace(/\s+$/, "")
+        if (script.includes("\n")) {
+          lines.push("        run: |")
+          for (const ln of script.split("\n")) lines.push("          " + ln)
         } else {
-          lines.push(`        run: ${JSON.stringify(script)}`)
+          lines.push("        run: " + q(script))
         }
-        if (Number(s.timeout)) lines.push(`        timeout: ${Number(s.timeout)}`)
-      } else if (s.type === 'package') {
-        lines.push(`      - package: ${(s.pkgs || '').trim() || 'curl'}`)
-      } else if (s.type === 'copy') {
-        if (s.name) lines.push(`      - name: ${String(s.name).replace(/"/g, '\\"')}`)
-        lines.push(`        copy: ${(s.src || '').trim()}`)
-        lines.push(`        dest: ${(s.dest || '/tmp/pkg.tar.gz').trim()}`)
-        if (s.mode && s.mode !== '644') lines.push(`        mode: ${String(s.mode).replace(/^0/, '0')}`)
-      } else if (s.type === 'service') {
-        lines.push(`      - service: ${(s.state || 'restart') + ' ' + (s.svc || 'nginx')}`)
-      } else if (s.type === 'wait') {
-        lines.push(`      - wait: ${Number(s.seconds || 5)}`)
+        if (Number(s.timeout)) lines.push("        timeout: " + Number(s.timeout))
+      } else if (s.type === "package") {
+        lines.push("      - package: " + q((s.pkgs || "").trim() || "curl"))
+      } else if (s.type === "copy") {
+        lines.push(s.name ? "      - name: " + q(s.name) : "      -")
+        lines.push("        copy: " + q((s.src || "").trim()))
+        lines.push("        dest: " + q((s.dest || "/tmp/pkg.tar.gz").trim()))
+        if (s.mode) {
+          const mStr = typeof s.mode === "string" ? s.mode : s.mode.toString(8)
+          lines.push("        mode: \"" + mStr.padStart(4, "0") + "\"")
+        }
+      } else if (s.type === "service") {
+        lines.push("      - service: " + q((s.state || "restart") + " " + (s.svc || "nginx")))
+      } else if (s.type === "wait") {
+        lines.push("      - wait: " + Number(s.seconds || 5))
       }
     }
   }
-  return lines.join('\n') + '\n'
+  return lines.join("\n") + "\n"
 }
+
 
 function formTasksFromParsed(parsed) {
   return (parsed.tasks || []).map((t) => ({
@@ -92,7 +97,7 @@ export default function Orchestration() {
   const [preview, setPreview] = useState(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [targetIps, setTargetIps] = useState('')
-  const [runOpts, setRunOpts] = useState({ mode: 'parallel', concurrency: 8, transport: 'auto', become: 'auto' })
+  const [runOpts, setRunOpts] = useState({ mode: 'parallel', concurrency: 8, transport: 'ssh', become: 'auto' })
 
   const [runDetail, setRunDetail] = useState(null)
   const [runModalOpen, setRunModalOpen] = useState(false)
@@ -284,44 +289,66 @@ export default function Orchestration() {
     pollTimer.current = setInterval(fetchRun, 1500)
   }
 
+  const [startingLock, setStartingLock] = useState(false)
+
   const handleRun = async () => {
+    // 同步防重复提交锁（覆盖确认弹窗全过程）
+    if (startingLock) return
+    setStartingLock(true)
     setBusy(true)
     setError('')
     setNotice('')
+    const snapshotYaml = currentYaml()
+    const snapshotTargets = targetIps
     const sendRun = (confirmToken) => http.post('/api/orchestration/run', {
       playbook_id: null,
       name: meta.name || '未命名编排',
       format: 'yaml',
-      content: currentYaml(),
-      target_ips: targetIps.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean),
+      content: snapshotYaml,
+      target_ips: snapshotTargets.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean),
       options: runOpts,
       confirm_token: confirmToken || undefined
-    }, { validateStatus: (st) => (st >= 200 && st < 300) || st === 409 })
+    }, { validateStatus: (st) => (st >= 200 && st < 300) || st === 409 || st === 400 || st === 403 })
 
     try {
       let res = await sendRun()
-      if (res && res.status === 409 && res.data && res.data.data && res.data.data.need_confirm) {
-        // 弹出编排高危确认框
-        const confirmed = await new Promise((resolve) => setOrchConfirm({ data: res.data.data, resolve }))
+      // http 拦截器返回的是 response.data，因此业务包装结构为 { status: 409, data: { need_confirm, ... } }
+      if (res && res.status === 409 && res.data && res.data.need_confirm) {
+        const confirmed = await new Promise((resolve) => setOrchConfirm({ data: res.data, resolve }))
         if (!confirmed) {
-          setNotice('已取消编排下发（高危命令未获确认）')
+          setNotice('已取消编排下发（未获确认，未创建任何任务）')
           setBusy(false)
+          setStartingLock(false)
           return
         }
-        const fullCmd = res.data.data.command_full || res.data.data.preview || ""
-        const cr = await http.post('/api/batch/guard/confirm', { command: fullCmd })
+        const cr = await http.post('/api/orchestration/run/confirm', {
+          manifest_text: res.data.manifest_text,
+          target_ips: res.data.target_ips
+        })
+        if (!cr || cr.status !== 0 || !cr.data || !cr.data.confirm_token) {
+          setError('确认令牌签发失败，未启动编排')
+          setBusy(false)
+          setStartingLock(false)
+          return
+        }
         res = await sendRun(cr.data.confirm_token)
       }
-      if (res && res.status === 0 && res.data && res.data.data) {
+      if (res && res.status === 0 && res.data && res.data.id) {
+        setNotice('编排已成功提交执行，请在下方查看进度')
         setRunModalOpen(true)
-        pollRun(res.data.data.id)
+        pollRun(res.data.id)
+        fetchOverview()
       } else {
-        setError((res && res.data && res.data.message) || '启动编排失败')
+        const msg = (res && res.message) || '启动编排失败（未确认是否创建任务，请先查看下方执行记录）'
+        setError(msg)
+        fetchOverview()
       }
     } catch (e) {
-      setError(e.response?.data?.message || '启动编排失败：请检查目标 IP 与包库')
+      setError('启动结果未知（网络异常或超时）：请先查看下方「执行记录」确认是否已受理，勿重复点击')
+      fetchOverview()
     } finally {
       setBusy(false)
+      setStartingLock(false)
     }
   }
 
@@ -379,37 +406,39 @@ export default function Orchestration() {
     }
   }
 
-  const insertPackageStep = (pkg, targetIpsStr = '') => {
+  const insertPackageStep = (pkg, targetIpsStr = "") => {
     const lower = pkg.filename.toLowerCase()
     let steps = []
-    if (lower.endsWith('.rpm')) {
+    if (lower.endsWith(".rpm")) {
+      const basePkg = pkg.filename.split(/[-_.]/)[0]
       steps = [
-        { type: 'copy', name: '下发 RPM 包 ' + pkg.filename, src: pkg.filename, dest: '/tmp/' + pkg.filename, mode: '420' },
-        { type: 'run', name: 'rpm 安装并返回结果', cmd: 'rpm -Uvh /tmp/' + pkg.filename + ' || rpm -ivh /tmp/' + pkg.filename + '\necho "RPM_EXIT_CODE=$?"\nrpm -qa | grep -i "' + pkg.filename.split(/[-_.]/)[0] + '" || true', timeout: 600 }
+        { type: "copy", name: "下发 RPM 包 " + pkg.filename, src: pkg.filename, dest: "/tmp/" + pkg.filename, mode: "0644" },
+        { type: "run", name: "rpm 安装并返回真实退出码", cmd: "__rc=0\nrpm -Uvh /tmp/" + pkg.filename + " || __rc=$?\necho \"RPM_EXIT_CODE=$__rc\"\nif [ \"$__rc\" -ne 0 ]; then exit \"$__rc\"; fi\nrpm -qa | grep -i " + basePkg + " || true", timeout: 600 }
       ]
-    } else if (lower.endsWith('.run') || lower.endsWith('.sh')) {
+    } else if (lower.endsWith(".run") || lower.endsWith(".sh")) {
       steps = [
-        { type: 'copy', name: '下发安装包 ' + pkg.filename, src: pkg.filename, dest: '/tmp/' + pkg.filename, mode: '493' },
-        { type: 'run', name: '赋权执行安装并返回结果', cmd: 'chmod +x /tmp/' + pkg.filename + '\n/tmp/' + pkg.filename + '\necho "RUN_EXIT_CODE=$?"', timeout: 900 }
+        { type: "copy", name: "下发安装包 " + pkg.filename, src: pkg.filename, dest: "/tmp/" + pkg.filename, mode: "0755" },
+        { type: "run", name: "赋权执行安装并返回真实退出码", cmd: "chmod +x /tmp/" + pkg.filename + "\n/tmp/" + pkg.filename + "\n__rc=$?\necho \"RUN_EXIT_CODE=$__rc\"\nexit \"$__rc\"", timeout: 900 }
       ]
     } else {
       steps = [
-        { type: 'copy', name: '下发 ' + pkg.filename, src: pkg.filename, dest: '/tmp/' + pkg.filename, mode: '420' },
-        { type: 'run', name: '安装部署', cmd: '# 安装命令\necho "开始部署 ' + pkg.filename + '"\ntar -xzf /tmp/' + pkg.filename + ' -C /opt/\necho "EXIT_CODE=$?"\n', timeout: 600 }
+        { type: "copy", name: "下发 " + pkg.filename, src: pkg.filename, dest: "/tmp/" + pkg.filename, mode: "0644" },
+        { type: "run", name: "安装部署", cmd: "tar -xzf /tmp/" + pkg.filename + " -C /opt/\n__rc=$?\necho \"EXIT_CODE=$__rc\"\nexit \"$__rc\"", timeout: 600 }
       ]
     }
     const newTask = {
-      name: '安装 ' + pkg.filename,
-      targets: targetIpsStr || '',
-      match_by: 'ip',
+      name: "安装 " + pkg.filename,
+      targets: targetIpsStr || "",
+      match_by: "ip",
       steps
     }
     const next = [...tasks, newTask]
     setTasks(next)
     setExpandedTask(next.length - 1)
-    setEditMode('form')
-    setNotice('已生成「' + newTask.name + '」子任务（' + (lower.endsWith('.rpm') ? 'RPM' : lower.endsWith('.run') ? 'RUN' : '通用') + '安装），请填写目标 IP 后启动')
+    setEditMode("form")
+    setNotice("已生成「" + newTask.name + "」子任务，请填写目标 IP 后启动")
   }
+
 
   const addTask = () => {
     const next = [...tasks, { name: `子任务 ${tasks.length + 1}`, targets: '', match_by: 'ip', steps: [{ type: 'run', name: '', cmd: '', timeout: 600 }] }]
@@ -784,9 +813,7 @@ export default function Orchestration() {
           <div className="space-y-1">
             <label className="text-[11px] text-muted-foreground">连接通道</label>
             <select value={runOpts.transport} onChange={(e) => setRunOpts({ ...runOpts, transport: e.target.value })} className="w-full px-2.5 py-1.5 text-xs bg-background border border-border rounded text-foreground">
-              <option value="auto">自动（优先 SSH）</option>
-              <option value="ssh">仅 SSH</option>
-              <option value="agent">仅探针 Agent</option>
+              <option value="ssh">仅 SSH（Agent 已只读）</option>
             </select>
           </div>
           <div className="space-y-1">

@@ -135,7 +135,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
   }
 
   const [tab, setTab] = useState('command') // command | file
-  const [transportMode, setTransportMode] = useState('auto') // auto | ssh | agent
+  const [transportMode, setTransportMode] = useState('ssh') // auto | ssh | agent
   const [selected, setSelected] = useState(() => new Set())
   const [search, setSearch] = useState('')
   const [locationFilter, setLocationFilter] = useState('all')
@@ -383,6 +383,12 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
         signal: controller.signal
       })
 
+      if (resp.status === 401) {
+        localStorage.removeItem('token')
+        window.location.href = '/signin'
+        return
+      }
+
       while (resp.status === 409) {
         let err = null
         try { err = await resp.json() } catch (e) {}
@@ -397,11 +403,15 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
           return
         }
 
-        const cmdToConfirm = payload.command || postCommand || ''
         const cr = await fetch('/api/batch/guard/confirm', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: localStorage.getItem('token') || '' },
-          body: JSON.stringify({ command: cmdToConfirm })
+          body: JSON.stringify({
+            command: err.data.command_full || (payload.command || postCommand || ''),
+            target_ids: payload.ids,
+            action: err.data.action || 'exec',
+            scope_extra: err.data.scope_extra || ''
+          })
         })
         const cj = await cr.json()
         if (!cj || !cj.data || !cj.data.confirm_token) throw new Error('签发确认令牌失败')
@@ -688,12 +698,10 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
               onChange={(e) => setTransportMode(e.target.value)}
               className="border border-border rounded-md px-2 py-1 bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             >
-              <option value="auto">自动（有 SSH 凭据走 SSH，否则走探针）</option>
-              <option value="ssh">仅 SSH（root 权限，需配置凭据）</option>
-              <option value="agent">仅探针（monitor 权限，需新版探针）</option>
+              <option value="ssh">仅 SSH（Agent 已只读）</option>
             </select>
             <span className="text-[11px] text-muted-foreground">
-              探针通道默认由 <code className="font-mono">monitor</code> 非 root 用户执行；若安装时启用 sudo，则命令与文件操作通过 <code className="font-mono">sudo -n</code> 以 root 执行。
+              Agent 已切换为只读监控通道，不接收远程任务；命令与文件下发仅针对已配置 SSH 凭据的节点。未配置凭据的探针节点将直接拒绝。
             </span>
           </div>
 

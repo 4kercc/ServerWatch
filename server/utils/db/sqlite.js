@@ -1,16 +1,27 @@
 const initSqlJs = require('sql.js')
 const path = require('path')
 const fs = require('fs')
+const crypto = require('crypto')
 const staticData = require('../../static_assets')
+const vault = require('../vault')
 
-const dbPath = path.resolve(process.cwd(), 'serverwatch.db')
+const dbPath = path.join(path.resolve(process.env.SERVERWATCH_DATA_DIR || process.cwd()), 'serverwatch.db')
 
 let SQL = null
 let db = null
 let isDirty = false
 let saveTimer = null
 
-// 异步节流持久化落盘机制：内存中微秒级读写，异步批量将 SQLite 写入磁盘，杜绝 I/O 阻塞并保证 100% 跨平台零二进制依赖
+function atomicWriteDb(file, buffer) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  const tmp = file + '.tmp.' + process.pid + '.' + crypto.randomBytes(4).toString('hex')
+  const fd = fs.openSync(tmp, 'w', 0o600)
+  try { fs.writeFileSync(fd, buffer); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  try { fs.chmodSync(tmp, 0o600) } catch (e) {}
+  fs.renameSync(tmp, file)
+  try { fs.chmodSync(file, 0o600) } catch (e) {}
+}
+
 function scheduleSave() {
   isDirty = true
   if (saveTimer) return
@@ -18,12 +29,10 @@ function scheduleSave() {
     saveTimer = null
     if (isDirty && db) {
       try {
-        const data = db.export()
-        const buffer = Buffer.from(data)
-        fs.writeFileSync(dbPath, buffer)
+        atomicWriteDb(dbPath, Buffer.from(db.export()))
         isDirty = false
       } catch (err) {
-        console.error('[SQLite] 保存数据库到磁盘失败:', err)
+        console.error('[SQLite] 原子落盘失败:', err.message)
       }
     }
   }, 1000)
@@ -31,12 +40,8 @@ function scheduleSave() {
 
 function flushSync() {
   if (isDirty && db) {
-    try {
-      const data = db.export()
-      const buffer = Buffer.from(data)
-      fs.writeFileSync(dbPath, buffer)
-      isDirty = false
-    } catch (e) {}
+    atomicWriteDb(dbPath, Buffer.from(db.export()))
+    isDirty = false
   }
 }
 
@@ -78,27 +83,35 @@ function execute(sql, params = []) {
 }
 
 // 同步/异步初始化方法
+let initPromise = null
 async function init() {
   if (db) return db
+  if (initPromise) return initPromise
+  initPromise = initInternal().catch((err) => { initPromise = null; throw err })
+  return initPromise
+}
 
+async function initInternal() {
   const sqlConfig = {}
   if (staticData && staticData.wasmBinaryBase64) {
     sqlConfig.wasmBinary = Buffer.from(staticData.wasmBinaryBase64, 'base64')
   }
-
   SQL = await initSqlJs(sqlConfig)
-
   if (fs.existsSync(dbPath)) {
+    let buf
+    try { buf = fs.readFileSync(dbPath) } catch (e) { throw new Error('无法读取数据库文件，拒绝以空库覆盖:' + e.message) }
+    if (buf.length < 16 || buf.toString('ascii', 0, 15) !== 'SQLite format 3') {
+      throw new Error('数据库文件头非法或已损坏，拒绝以空库覆盖:' + dbPath)
+    }
     try {
-      const fileBuffer = fs.readFileSync(dbPath)
-      db = new SQL.Database(fileBuffer)
+      db = new SQL.Database(buf)
+      db.exec('SELECT count(*) FROM sqlite_master')
     } catch (e) {
-      db = new SQL.Database()
+      throw new Error('数据库加载失败，拒绝以空库覆盖:' + e.message)
     }
   } else {
     db = new SQL.Database()
   }
-
   // 初始化基础表结构
   db.run(`
     CREATE TABLE IF NOT EXISTS nodes (
@@ -288,7 +301,30 @@ async function init() {
     db.run(`UPDATE nodes SET recordable = 1 WHERE recordable IS NULL OR recordable = 0;`)
   } catch(e) {}
 
-  scheduleSave()
+  // SSH 凭据静态加密迁移：先备份原库（受限权限），迁移后用 VACUUM 清理空闲页明文
+  try {
+    const encRows = queryAll("SELECT id, ssh_password, ssh_key FROM nodes WHERE (ssh_password != '' AND ssh_password NOT LIKE 'enc:v1:%') OR (ssh_key != '' AND ssh_key NOT LIKE 'enc:v1:%')")
+    if (encRows.length) {
+      const bdir = path.join(path.dirname(dbPath), '.secure-backups', 'pre-enc-' + new Date().toISOString().replace(/[:.]/g, '-'))
+      fs.mkdirSync(bdir, { recursive: true, mode: 0o700 })
+      try { fs.chmodSync(bdir, 0o700) } catch (e) {}
+      atomicWriteDb(path.join(bdir, 'legacy-plain.db'), Buffer.from(db.export()))
+      for (const row of encRows) {
+        const ep = row.ssh_password && !String(row.ssh_password).startsWith('enc:v1:') ? vault.encryptSecret(row.ssh_password, 'node:' + row.id + ':ssh_password') : (row.ssh_password || '')
+        const ek = row.ssh_key && !String(row.ssh_key).startsWith('enc:v1:') ? vault.encryptSecret(row.ssh_key, 'node:' + row.id + ':ssh_key') : (row.ssh_key || '')
+        db.run('UPDATE nodes SET ssh_password = ?, ssh_key = ? WHERE id = ?', [ep, ek, row.id])
+      }
+      try { db.run('VACUUM') } catch (e) {}
+      atomicWriteDb(dbPath, Buffer.from(db.export()))
+      isDirty = false
+    }
+  } catch (e) {
+    throw new Error('SSH 凭据加密迁移失败，拒绝继续启动:' + e.message)
+  }
+
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 })
+  if (isDirty) flushSync()
+  try { fs.chmodSync(dbPath, 0o600) } catch (e) {}
   return db
 }
 

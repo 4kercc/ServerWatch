@@ -60,8 +60,7 @@ export default function SshConnectButton() {
           setMsg('一次最多同时连接 4 台服务器')
           return prev
         }
-        const hasAgent = n.installed && (parseInt((n.snapshot || {}).agent_version, 10) || 0) >= 2
-        const defMode = n.ssh_ready ? 'ssh' : (hasAgent ? 'pty' : 'agent')
+        const defMode = 'ssh'
         next[k] = defMode
       }
       return next
@@ -153,7 +152,7 @@ export default function SshConnectButton() {
 
                 return (
                   <div key={k} className={`px-5 py-2.5 flex flex-wrap items-center gap-3 transition ${isSelected ? 'bg-primary/5' : 'hover:bg-muted/30'}`}>
-                    <button onClick={() => toggleNode(n)} className="flex items-center gap-2 text-left min-w-0 flex-1">
+                    <button disabled={!hasSsh} onClick={() => toggleNode(n)} className="flex items-center gap-2 text-left min-w-0 flex-1 disabled:opacity-40 disabled:cursor-not-allowed">
                       {isSelected ? <CheckSquare className="h-4 w-4 text-primary shrink-0" /> : <Square className="h-4 w-4 text-muted-foreground shrink-0" />}
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-foreground truncate">{n.label || '未命名主机'}</div>
@@ -167,9 +166,7 @@ export default function SshConnectButton() {
                         onChange={(e) => setMode(n, e.target.value)}
                         className="px-2 py-1 text-xs bg-background border border-border rounded text-foreground"
                       >
-                        {hasSsh && <option value="ssh">SSH 长连接</option>}
-                        {hasAgent && <option value="pty">Agent 长连接（交互式 PTY）</option>}
-                        {hasAgent && <option value="agent">Agent 命令控制台（心跳）</option>}
+                        <option value="ssh">SSH 长连接</option>
                         {!hasSsh && !hasAgent && <option value="ssh">SSH（未配置凭据）</option>}
                       </select>
                     )}
@@ -180,7 +177,7 @@ export default function SshConnectButton() {
 
             <div className="px-5 py-3 border-t border-border bg-muted/20 flex items-center justify-between gap-3">
               <div className="text-[11px] text-muted-foreground leading-relaxed">
-                SSH 走原生加密长连接；Agent 长连接通过目标机 Python3 PTY 桥主动回连，支持交互命令。
+                第一阶段安全策略：仅提供 SSH 加密长连接终端；Agent 通道已设为只读监控，PTY 与命令控制台默认关闭。无 SSH 凭据节点不能选择。
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button onClick={() => setOpen(false)} className="px-3 py-1.5 rounded-md border border-border text-xs text-muted-foreground hover:text-foreground transition">取消</button>

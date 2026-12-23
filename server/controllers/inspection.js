@@ -267,8 +267,8 @@ async function inspectNode(node, ignorePatterns = []) {
       transport = 'ssh'
       result = await execOnNode(node, command, NODE_TIMEOUT_SEC).promise
     } else if (cap.hasAgent) {
-      transport = 'agent'
-      result = await runAgentTask(node, command, NODE_TIMEOUT_SEC)
+      transport = 'none'
+      result = { status: 'skipped', output: '', error: 'Agent 已切换为只读监控模式，远程巡检需配置 SSH 凭据', duration_ms: 0 }
     } else {
       return {
         node,

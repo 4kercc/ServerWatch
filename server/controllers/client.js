@@ -204,160 +204,97 @@ ${report('"$__SW_STATUS"', '"$__SW_OUT"')}
 
 module.exports = {
 
+  // 已停用的旧式一键管道安装：引导管理员下载受控离线安装包（需登录）
+  async caBundle(ctx) {
+    const pki = require('../utils/pki')
+    const AdmZip = require('adm-zip')
+    const fsx = require('fs')
+    const p = pki.caPaths()
+    if (!fsx.existsSync(p.publicCa)) { ctx.status = 404; ctx.body = { status: 404, message: 'CA 未配置' }; return }
+    const zip = new AdmZip()
+    zip.addFile('serverwatch-ca.pem', fsx.readFileSync(p.publicCa))
+    zip.addFile('ca.sha256', Buffer.from(pki.sha256OfFile(p.publicCa) + String.fromCharCode(10)))
+    zip.addFile('agent.sh', Buffer.from(getShellContent('agent.sh'), 'utf8'))
+    zip.addFile('install.sh', Buffer.from(getShellContent('install.sh'), 'utf8'))
+    ctx.type = 'application/zip'
+    ctx.set('Cache-Control', 'no-store')
+    ctx.set('Content-Disposition', 'attachment; filename="serverwatch-ca-and-installer.zip"')
+    ctx.body = zip.toBuffer()
+  },
+
   async install(ctx) {
+    ctx.status = 410
+    ctx.type = "text/plain; charset=utf-8"
+    ctx.body = "ServerWatch 已停止明文管道安装。请管理员登录控制台下载离线安装包后通过受信渠道分发安装。" + String.fromCharCode(10)
+  },
 
-    let id = ctx.params.id
+  async uninstall(ctx) {
+    const sh = getShellContent('uninstall.sh')
+    ctx.type = 'text/plain; charset=utf-8'
+    ctx.body = sh
+  },
 
-    let interval = 5
+  // 仅允许登录管理员下载离线安装包（ZIP：install.sh、agent.sh、CA 公证书、CA 指纹、安装说明）
+  async installPackage(ctx) {
+    const id = ctx.params.id
+    const node = await service.getNodeById(id)
+    if (!node) {
+      ctx.status = 404
+      ctx.body = { status: 404, message: '节点不存在，无法生成专属安装包' }
+      return
+    }
+    const pki = require('../utils/pki')
+    const fsx = require('fs')
+    const pathx = require('path')
+    const AdmZip = require('adm-zip')
 
-    // 自动嗅探模式安装：以全局嗅探密钥作为安装令牌，批量部署无需预先创建节点
-    if (id && id === config.data().discover_key) {
-      // 已封禁来源 IP 拒绝嗅探探针安装
-      if (await service.isIpBanned(getSourceIp(ctx))) {
-        ctx.status = 403
-        ctx.body = 'banned'
-        return
-      }
-      let sh = getShellContent('install.sh')
-      let host = safeOrigin(ctx) + '/client/agent/' + id
-      sh = sh.replace(/__HOST__/g, host)
-            .replace('__TOKEN__', 'DISCOVER ' + id)
-            .replace('__INTERVAL__', createInterval(5))
-      ctx.type = 'text/plain; charset=utf-8'
-      ctx.body = sh.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    const p = pki.caPaths()
+    const certCheck = pki.verifyServerCert({})
+    if (!fsx.existsSync(p.publicCa) || !certCheck.ok) {
+      ctx.status = 500
+      ctx.body = { status: 500, message: '主控 CA 未就绪或证书校验未通过，请管理员先执行 setup-tls' }
       return
     }
 
-    if(id){
-      let obj = await service.getNodeById(id)
-      if(obj){
-        let sh = getShellContent('install.sh')
+    const caPem = fsx.readFileSync(p.publicCa)
+    const caSha256 = pki.sha256OfFile(p.publicCa)
+    const endpoint = safeOrigin(ctx)
+    const zip = new AdmZip()
+    zip.addFile('install.sh', Buffer.from(getShellContent('install.sh'), 'utf8'))
+    zip.addFile('agent.sh', Buffer.from(getShellContent('agent.sh'), 'utf8'))
+    zip.addFile('uninstall.sh', Buffer.from(getShellContent('uninstall.sh'), 'utf8'))
+    zip.addFile('serverwatch-ca.pem', caPem)
+    zip.addFile('ca.sha256', Buffer.from(caSha256 + String.fromCharCode(10)))
+    // 包含节点专属令牌的本地参数文件（仅用于受控离线分发）
+    zip.addFile('node-token.txt', Buffer.from(String(node.id) + String.fromCharCode(10)))
+    zip.addFile('README.txt', Buffer.from([
+      'ServerWatch 只读监控探针离线安装包（第一阶段安全基线）',
+      '',
+      '主控地址: ' + endpoint,
+      'CA SHA256 指纹: ' + caSha256,
+      '',
+      '安全要求：',
+      '1. 本压缩包含节点专属上报令牌和主控 CA，请通过企业受信运维渠道（内网文件服务器/堡垒机/配置管理）分发到目标机，不要经外部聊天工具传输。',
+      '2. 安装前请通过独立渠道核对该包 SHA256 与主控公布的指纹一致。',
+      '3. 在目标机解压后以 root 执行：',
+      '   bash install.sh --endpoint "' + endpoint + '" --ca-file ./serverwatch-ca.pem --ca-sha256 "' + caSha256 + '" --token "$(cat ./node-token.txt)"',
+      '4. 该探针仅采集并加密上报监控指标：不执行远程命令、不接收文件、不提权、不访问互联网。',
+      '5. 更新已有旧探针：同样使用本包重新执行安装脚本，会原子替换为只读探针并关闭原 sudo 模式。',
+      ''
+    ].join(String.fromCharCode(10)), 'utf8'))
 
-        let host = safeOrigin(ctx) + '/client/agent/' + id
-
-        let update_interval = obj.update_interval || 5
-
-        sh = sh.replace(/__HOST__/g , host)
-              .replace('__TOKEN__',id)
-              .replace('__INTERVAL__',createInterval(update_interval))
-        ctx.type = 'text/plain; charset=utf-8'
-        ctx.body = sh.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-      }else{
-        ctx.status = 403
-        ctx.body = 'Node not found'
-      }
-    }else{
-      ctx.status = 403
-      ctx.body = 'Missing node id'
-    }
-    
+    ctx.type = 'application/zip'
+    ctx.set('Cache-Control', 'no-store')
+    ctx.set('Content-Disposition', 'attachment; filename="serverwatch-agent-' + String(node.index_id || 'pkg') + '.zip"')
+    ctx.body = zip.toBuffer()
   },
 
-  async uninstall(ctx){
-    let id = ctx.params.id
-    if(id){
-      let isValid = await service.hasNode(id)
-      if(isValid){
-        let sh = getShellContent('uninstall.sh')
-
-        let host = safeOrigin(ctx) + '/client/remove/' + id
-
-        sh = sh.replace(/__HOST__/g , host)
-              .replace('__TOKEN__',id)
-
-        ctx.type = 'text/plain; charset=utf-8'
-        ctx.body = sh.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-      }else{
-        ctx.status = 403
-        ctx.body = 'Node not found'
-      }
-    }else{
-      ctx.status = 403
-      ctx.body = 'Missing node id'
-    }
-  },
-
-  async agent(ctx){
-    let id = ctx.params.id
-
-    if(id){
-
-      // 嗅探模式的探针脚本下发：携带双通道地址 (嗅探推送 + 正式托管上报)，
-      // 并缓存本次安装上报的地理位置元数据，供该 IP 后续 push 预填充位置信息
-      if (id === config.data().discover_key) {
-        // 已封禁来源 IP 拒绝下发嗅探探针脚本
-        if (await service.isIpBanned(getSourceIp(ctx))) {
-          ctx.status = 403
-          ctx.body = 'banned'
-          return
-        }
-        let { data } = ctx.request.body || {}
-        if (data) {
-          try {
-            const meta = _.base64(data)
-            const parts = meta.split(/(?:：|\s{2,})/)
-            const srcIp = getSourceIp(ctx)
-            // 解构语义与托管通道一致：parts[1]=IP, parts[3]=位置, parts[4]=运营商
-            if (srcIp && parts[1]) {
-              pendingMeta[srcIp] = {
-                location: parts[3] || '',
-                isp: parts[4] || '',
-                ts: Date.now()
-              }
-            }
-          } catch (e) {}
-        }
-
-        let sh = getShellContent('agent.sh')
-        sh = sh.replace(/__UPDATE_HOST__/g, safeOrigin(ctx) + '/client/update')
-              .replace(/__PUSH_HOST__/g, safeOrigin(ctx) + '/client/push/' + id)
-              .replace(/__AGENT_HOST__/g, safeOrigin(ctx) + '/client/agent/' + id)
-              .replace(/__HOST__/g, safeOrigin(ctx) + '/client/update')
-        ctx.type = 'text/plain; charset=utf-8'
-        ctx.body = sh.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-        return
-      }
-
-      let isValid = await service.hasNode(id)
-
-      if(isValid){
-
-        let { data } = ctx.request.body || {}
-        let [ip , location , isp ] = ['','','']
-        if(data){
-          data = _.base64(data);
-          [,ip,, location, isp] = data.split(/(?:：|\s{2,})/)
-        }
-
-        let sh = getShellContent('agent.sh')
-
-        let host = safeOrigin(ctx) + '/client/update'
-
-        sh = sh.replace(/__UPDATE_HOST__/g, host)
-              .replace(/__PUSH_HOST__/g, host)
-              .replace(/__AGENT_HOST__/g, safeOrigin(ctx) + '/client/agent/' + id)
-              .replace(/__HOST__/g , host)
-
-        // 仅安装阶段 (POST) 回填节点元数据；探针自更新走 GET，不得覆盖已有 IP/位置信息
-        if (ctx.method === 'POST') {
-          service.updateNodeById(id , {
-            installed:true , ip , location , isp
-          })
-        }
-
-        ctx.type = 'text/plain; charset=utf-8'
-        ctx.body = sh.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-
-      }else{
-        ctx.status = 403
-        ctx.body = 'Node not found'
-      }
-
-    }else{
-      ctx.status = 403
-      ctx.body = 'Missing node id'
-    }
-
+  // 旧探针自更新请求：返回非脚本标记文本，阻止其无条件替换，提示改用受控离线安装包
+  async agent(ctx) {
+    // 如果是浏览器/管理员直接获取（Accept 含 zip 或查询 dl=1），重定向到受控包接口由路由鉴权处理
+    ctx.status = 410
+    ctx.type = 'text/plain; charset=utf-8'
+    ctx.body = 'readonly agent self-update disabled; use authenticated offline package'
   },
 
   async update(ctx){
@@ -377,14 +314,9 @@ module.exports = {
       snapshot.agent_sudo = parseInt(sudo, 10) === 1 ? 1 : 0
       await service.record(token , snapshot)
 
-      // 心跳响应顺带下发一条待执行任务：探针识别 #SERVERWATCH-TASK 前缀后 eval 执行
-      const task = await taskService.takePendingTask(token)
-      if (task) {
-        ctx.type = 'text/plain; charset=utf-8'
-        ctx.body = buildTaskScript(ctx, token, task)
-      } else {
-        ctx.body = 'success'
-      }
+      // 第一阶段只读监控：心跳仅回传固定确认文本，绝不下发任务脚本
+      ctx.type = 'text/plain; charset=utf-8'
+      ctx.body = 'success'
     }else{
       ctx.body = 'miss token'
       ctx.status = 403
@@ -394,6 +326,11 @@ module.exports = {
 
   // 探针回传任务执行结果
   async taskResult(ctx){
+    if (!taskService.agentRemoteExecAllowed()) {
+      ctx.status = 403
+      ctx.body = 'forbidden in readonly mode'
+      return
+    }
     const token = ctx.params.token
     const body = ctx.request.body || {}
     if (!(await service.hasNode(token))) {
@@ -448,6 +385,11 @@ module.exports = {
 
   // 探针拉取文件下发任务对应的临时文件
   async taskFile(ctx){
+    if (!taskService.agentRemoteExecAllowed()) {
+      ctx.status = 403
+      ctx.body = 'forbidden in readonly mode'
+      return
+    }
     const file = await taskService.getFile(ctx.params.token)
     if (!file || !file.path || !fs.existsSync(file.path)) {
       ctx.status = 404

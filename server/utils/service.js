@@ -1,86 +1,55 @@
-const { execSync, spawn } = require('child_process')
 const fs = require('fs')
 const path = require('path')
-const sslManager = require('./ssl')
+const { execSync, execFileSync } = require('child_process')
 
 const SERVICE_NAME = 'serverwatch'
-const SYSTEMD_PATH = `/etc/systemd/system/${SERVICE_NAME}.service`
-const PID_FILE = path.resolve(process.cwd(), 'serverwatch.pid')
-const LOG_FILE = path.resolve(process.cwd(), 'serverwatch.log')
-const CONFIG_PATH = path.resolve(process.cwd(), 'config.json')
+const SERVICE_USER = 'serverwatch'
+const INSTALL_DIR = process.env.SERVERWATCH_INSTALL_DIR || '/usr/local/lib/serverwatch'
+const DATA_DIR = process.env.SERVERWATCH_DATA_DIR || '/var/lib/serverwatch'
+const SECRETS_DIR = process.env.SERVERWATCH_SECRETS_DIR || '/etc/serverwatch'
+const SERVICE_FILE = `/etc/systemd/system/${SERVICE_NAME}.service`
 
-function getBinaryPath() {
-  return process.execPath || process.argv[0]
+function runCmd(cmd) {
+  try { return execSync(cmd, { stdio: 'pipe' }).toString().trim() } catch (e) { return null }
 }
 
 function getWorkDir() {
   return process.cwd()
 }
 
-function hasSystemd() {
-  try {
-    return fs.existsSync('/run/systemd/system') || fs.existsSync('/etc/systemd/system')
-  } catch (e) {
-    return false
-  }
-}
-
-function runCmd(cmd) {
-  try {
-    return execSync(cmd, { stdio: 'pipe' }).toString()
-  } catch (err) {
-    return null
-  }
-}
-
-function isProcessAlive(pid) {
-  if (!pid || isNaN(pid)) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (e) {
-    return false
-  }
-}
-
-// 精确获取运行中的 ServerWatch 进程 PID（仅认有效 PID 文件与真实存活进程）
-function getPid() {
-  if (fs.existsSync(PID_FILE)) {
-    try {
-      const content = fs.readFileSync(PID_FILE, 'utf8').trim()
-      const pid = parseInt(content)
-      if (pid && isProcessAlive(pid)) {
-        return pid
-      } else {
-        // 残留的无效 PID 文件自动清理
-        try { fs.unlinkSync(PID_FILE) } catch (e) {}
-      }
-    } catch (e) {}
-  }
-  return null
-}
-
-function getSpawnArgs() {
-  // __filename 是 Node.js 内置变量，在 pkg 快照���永远精确指向内嵌的 bundle.cjs 虚拟绝对路径
-  return [__filename]
-}
-
 function generateSystemdService() {
-  const bin = getBinaryPath()
-  const workDir = getWorkDir()
   return `[Unit]
-Description=ServerWatch Monitor Service
+Description=ServerWatch Monitor Service (Hardened)
 After=network.target network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${workDir}
-ExecStart=${bin} ${__filename}
-Restart=always
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${DATA_DIR}
+Environment=SERVERWATCH_DATA_DIR=${DATA_DIR}
+Environment=SERVERWATCH_SECRETS_DIR=${SECRETS_DIR}
+Environment=SERVERWATCH_MASTER_KEY_FILE=${SECRETS_DIR}/master.key
+Environment=SERVERWATCH_PKI_DIR=${SECRETS_DIR}/tls
+ExecStart=${INSTALL_DIR}/serverwatch-linux run --daemon
+Restart=on-failure
 RestartSec=5
-KillMode=process
+KillMode=control-group
+TimeoutStopSec=20
+UMask=0077
 LimitNOFILE=65535
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+ReadWritePaths=${DATA_DIR} ${SECRETS_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -88,200 +57,106 @@ WantedBy=multi-user.target
 }
 
 const serviceManager = {
-  // 安装/更新 systemd 服务文件
+  // 在 root 本地执行：创建专用低权限用户、准备数据与证书权限、安装加固后的 systemd 服务
   installSystemd() {
-    if (!hasSystemd()) {
-      console.log('[-] 当前系统不支持 systemd。')
+    if (process.platform === 'win32') {
+      console.log('[-] Windows 不支持 systemd 安装，请直接运行二进制。')
       return false
     }
+    if (process.getuid && process.getuid() !== 0) {
+      console.log('[-] 安装系统服务需要以 root 身份在本地执行。')
+      return false
+    }
+
+    // 1. 专用无登录用户
+    runCmd(`id -u ${SERVICE_USER} >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin ${SERVICE_USER}`)
+    if (runCmd(`id -u ${SERVICE_USER} >/dev/null 2>&1 && echo ok`) !== 'ok') {
+      // 兼容部分发行版 nologin 路径
+      runCmd(`usermod -s /sbin/nologin ${SERVICE_USER}`)
+    }
+
+    const binPath = path.resolve(process.cwd(), process.argv[1] || '')
+    let execBin = path.join(INSTALL_DIR, 'serverwatch-linux')
+    if (fs.existsSync(binPath) && fs.statSync(binPath).isFile()) {
+      fs.mkdirSync(INSTALL_DIR, { recursive: true, mode: 0o755 })
+      if (path.resolve(binPath) !== path.resolve(execBin)) fs.copyFileSync(binPath, execBin)
+      fs.chmodSync(execBin, 0o755)
+      // 清除扩展属性
+      runCmd(`setcap -r ${execBin} 2>/dev/null || true`)
+    } else if (!fs.existsSync(execBin)) {
+      console.log('[-] 未找到可执行文件 ' + execBin)
+      return false
+    }
+
+    // 2. 数据与密钥目录
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 })
+    fs.mkdirSync(path.join(DATA_DIR, 'reports'), { recursive: true, mode: 0o700 })
+    fs.mkdirSync(path.join(DATA_DIR, 'vuln_reports'), { recursive: true, mode: 0o700 })
+    fs.mkdirSync(path.join(DATA_DIR, 'task_files'), { recursive: true, mode: 0o700 })
+    fs.mkdirSync(path.join(DATA_DIR, 'packages'), { recursive: true, mode: 0o700 })
+    fs.mkdirSync(SECRETS_DIR, { recursive: true, mode: 0o750 })
+    fs.mkdirSync(path.join(SECRETS_DIR, 'tls'), { recursive: true, mode: 0o750 })
+
+    try { execSync(`chown -R ${SERVICE_USER}:${SERVICE_USER} "${DATA_DIR}"`, { stdio: 'pipe' }) } catch (e) {}
     try {
-      const content = generateSystemdService()
-      fs.writeFileSync(SYSTEMD_PATH, content)
-      runCmd('systemctl daemon-reload')
-      return true
-    } catch (err) {
-      console.error('[-] 安装 systemd 服务失败 (请确保具备 root 权限):', err.message)
-      return false
-    }
-  },
-
-  // 启动服务 (优先使用 systemd，若无 systemd 或未 enable 则使用精确后台守护进程)
-  start() {
-    if (hasSystemd() && fs.existsSync(SYSTEMD_PATH)) {
-      console.log('[*] 正在通过 systemd 启动 ServerWatch 服务...')
-      runCmd(`systemctl start ${SERVICE_NAME}`)
-      this.status()
-      return
-    }
-
-    const pid = getPid()
-    if (pid) {
-      console.log(`[!] ServerWatch 服务已在运行中 (PID: ${pid})`)
-      return
-    }
-
-    console.log('[*] 正在后台启动 ServerWatch 服务...')
-    const bin = getBinaryPath()
-    const outFd = fs.openSync(LOG_FILE, 'a')
-    const spawnArgs = getSpawnArgs()
-    
-    // 使用 node 真正的后台分离进程启动 (精准传递 pkg 内置虚拟路径，彻底规避 Cannot find module 错误)
-    const child = spawn(bin, spawnArgs, {
-      cwd: getWorkDir(),
-      detached: true,
-      stdio: ['ignore', outFd, outFd],
-      env: Object.assign({}, process.env, { SERVERWATCH_DAEMON: '1' })
-    })
-    
-    child.unref()
-
-    fs.writeFileSync(PID_FILE, String(child.pid))
-    console.log(`[+] ServerWatch 已在后台启动 (PID: ${child.pid})，日志记录于: ${LOG_FILE}`)
-  },
-
-  // 停止服务
-  stop() {
-    if (hasSystemd() && fs.existsSync(SYSTEMD_PATH)) {
-      console.log('[*] 正在通过 systemd 停止 ServerWatch 服务...')
-      runCmd(`systemctl stop ${SERVICE_NAME}`)
-    }
-
-    const pid = getPid()
-    if (pid) {
-      console.log(`[*] 正在终止进程 (PID: ${pid})...`)
-      try {
-        process.kill(pid, 'SIGTERM')
-      } catch (e) {
-        runCmd(`kill -9 ${pid} 2>/dev/null || true`)
+      if (fs.existsSync(path.join(SECRETS_DIR, 'master.key'))) {
+        execSync(`chown root:${SERVICE_USER} "${path.join(SECRETS_DIR, 'master.key')}" && chmod 640 "${path.join(SECRETS_DIR, 'master.key')}"`, { stdio: 'pipe' })
       }
-    }
-
-    if (fs.existsSync(PID_FILE)) {
-      try { fs.unlinkSync(PID_FILE) } catch (e) {}
-    }
-    console.log('[+] ServerWatch 服务已停止。')
-  },
-
-  // 重启服务
-  restart() {
-    console.log('[*] 正在重启 ServerWatch 服务...')
-    this.stop()
-    const sleep = ms => {
-      const start = Date.now()
-      while (Date.now() - start < ms) {}
-    }
-    sleep(1000)
-    this.start()
-  },
-
-  // 自动化申请 Let's Encrypt 证书并启动/重启服务
-  async handleSsl(domain, action) {
-    if (!domain) {
-      console.error('[-] 缺少域名参数！格式: ./serverwatch-linux ssl <your-domain.com> [start|restart]')
-      return
-    }
-
-    // 1. 验证域名 DNS 指向
-    const isValid = await sslManager.verifyDomain(domain)
-    if (!isValid) {
-      console.error(`[-] 域名 [${domain}] 尚未解析到本机 IP，已终止签发。`)
-      return
-    }
-
-    // 2. 如果当前有服务在运行且可能占用 80 端口，先提示
-    console.log('[*] 准备申请并签发 Let\'s Encrypt 免费 SSL 证书...')
-    const certResult = await sslManager.issueCert(domain)
-    if (!certResult) {
-      console.error('[-] SSL 证书配置未完成。')
-      return
-    }
-
-    // 3. 更新 config.json 开启 ssl 与 domain 配置
-    let cfg = {}
-    if (fs.existsSync(CONFIG_PATH)) {
-      try { cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) } catch (e) {}
-    }
-    cfg.domain = domain
-    cfg.ssl = true
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2))
-    console.log(`[+] 已更新 config.json：开启 SSL HTTPS 模式 (域名: ${domain})`)
-
-    // 4. 执行后续指令 (默认 restart / start)
-    if (action === 'start' || !action) {
-      console.log('[*] 正在启动 ServerWatch HTTPS 服务...')
-      this.enable()
-      this.restart()
-    } else if (action === 'restart') {
-      this.restart()
-    }
-  },
-
-  // 查看运行状态
-  status() {
-    console.log('=====================================================')
-    console.log(' ServerWatch 服务运行状态')
-    console.log('=====================================================')
-
-    if (hasSystemd() && fs.existsSync(SYSTEMD_PATH)) {
-      const sysStatus = runCmd(`systemctl status ${SERVICE_NAME} --no-pager || true`)
-      if (sysStatus) {
-        console.log(sysStatus.trim())
-        console.log('=====================================================')
-        return
+      if (fs.existsSync(path.join(SECRETS_DIR, 'tls/key.pem'))) {
+        execSync(`chown root:${SERVICE_USER} "${path.join(SECRETS_DIR, 'tls/key.pem')}" && chmod 640 "${path.join(SECRETS_DIR, 'tls/key.pem')}"`, { stdio: 'pipe' })
       }
-    }
+      execSync(`chown root:root "${SECRETS_DIR}" "${path.join(SECRETS_DIR, 'tls')}" && chmod 750 "${SECRETS_DIR}" "${path.join(SECRETS_DIR, 'tls')}"`, { stdio: 'pipe' })
+      // 注意：配置需在 secrets 目录或数据目录允许服务账号读取（密码哈希与加密存储）
+      execSync(`chown root:${SERVICE_USER} "${SECRETS_DIR}" 2>/dev/null || true`, { stdio: 'pipe' })
+    } catch (e) {}
 
-    const pid = getPid()
-    if (pid) {
-      console.log(` 状态: 运行中 (Active - Running)`)
-      console.log(` 进程 PID: ${pid}`)
-      console.log(` 工作目录: ${getWorkDir()}`)
-      console.log(` 日志文件: ${LOG_FILE}`)
-    } else {
-      console.log(` 状态: 未运行 (Stopped)`)
-    }
-    console.log('=====================================================')
-  },
-
-  // 设置开机自启
-  enable() {
-    if (!this.installSystemd()) return
+    fs.writeFileSync(SERVICE_FILE, generateSystemdService(), { mode: 0o644 })
+    runCmd('systemctl daemon-reload')
     runCmd(`systemctl enable ${SERVICE_NAME}`)
-    console.log('[+] ServerWatch 开机自启已成功开启 (systemd enabled)！')
+    console.log('[+] systemd 加固服务已安装，工作目录: ' + DATA_DIR)
+    return true
   },
 
-  // 关闭开机自启
+  start() {
+    if (process.platform === 'win32') return runDaemonInBackground()
+    if (runCmd('command -v systemctl')) runCmd(`systemctl start ${SERVICE_NAME}`)
+  },
+  stop() {
+    if (runCmd('command -v systemctl')) runCmd(`systemctl stop ${SERVICE_NAME}`)
+  },
+  restart() {
+    if (runCmd('command -v systemctl')) runCmd(`systemctl restart ${SERVICE_NAME}`)
+  },
+  enable() {
+    if (runCmd('command -v systemctl')) runCmd(`systemctl enable ${SERVICE_NAME}`)
+  },
   disable() {
-    if (hasSystemd()) {
-      runCmd(`systemctl disable ${SERVICE_NAME}`)
-      console.log('[+] ServerWatch 开机自启已成功关闭 (systemd disabled)。')
-    }
+    if (runCmd('command -v systemctl')) runCmd(`systemctl disable ${SERVICE_NAME}`)
+  },
+  status() {
+    if (runCmd('command -v systemctl')) runCmd(`systemctl status ${SERVICE_NAME} --no-pager`)
+  },
+  help() {
+    console.log(`ServerWatch 本地管理命令:
+  二进制 run                           前台启动 HTTPS 服务
+  二进制 install-service              (root) 创建专用 serverwatch 账户与加固 systemd 服务
+  二进制 setup-tls <IP> [IP...]       (root) 生成本地私有 CA 与 IP SAN 证书（离线）
+  二进制 setup-ca-bundle <输出目录>   导出 CA 公证书与 SHA256 指纹供离线信任分发
+  二进制 reset-admin-password         (root) 交互式从标准输入读取新密码（至少12位），轮换密钥
+  二进制 rotate-secrets               (root) 轮换 JWT / MCP / 发现密钥，撤销所有会话
+  二进制 migrate-data <旧数据目录>    (root) 迁移旧 /root 等目录的 config.json / serverwatch.db`)
   },
 
-  // 打印帮助菜单
-  help() {
-    const binName = path.basename(getBinaryPath())
-    console.log(`
-ServerWatch - 现代服务器集群监控运维服务管理工具
-
-使用格式:
-  ./${binName} <command>
-
-常用指令:
-  start                     启动 ServerWatch 后台服务
-  stop                      停止 ServerWatch 服务
-  restart                   重启 ServerWatch 服务
-  status                    查看 ServerWatch 服务的运行状态与 PID
-  enable                    安装并开启 systemd 开机自启
-  disable                   禁用 systemd 开机自启
-  ssl <domain> [start]      自动校验域名、签发 Let's Encrypt 证书、开启 HTTPS 并启动
-  run                       在前台直接运行 ServerWatch (用于调试/容器/Systemd)
-  help                      显示此帮助信息
-
-使用示例:
-  ./${binName} ssl mx.mk start   # 自动为 mx.mk 签发证书、配置 HTTPS 与自动续期并后台启动
-`)
+  handleSsl(domain, action) {
+    // 旧公网 ACME 流程内网不可用，拒绝外联；提供本地私有 CA 提示
+    console.log('[-] 第一阶段内网安全模式已禁用公网 ACME 外联与 HTTP 80 验证。')
+    console.log('    内网 IP 证书请使用本地私有 CA：./serverwatch-linux setup-tls <访问IP>')
+    process.exit(1)
   }
+}
+
+function runDaemonInBackground() {
+  console.log('Windows 请使用 PowerShell Start-Process 后台运行。')
 }
 
 module.exports = serviceManager

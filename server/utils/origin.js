@@ -1,10 +1,7 @@
 const os = require('os')
 const config = require('../config')
 
-// Host 头白名单：主机名只允许字母/数字/点/下划线/连字符或 IPv6 括号形式，可选端口。
-// Host 头会被原样拼进下发给管理员/探针的 Shell 脚本与安装命令，
-// 必须严格校验，防止 `Host: 127.0.0.1"; evil #` 一类的头部注入变成命令注入。
-const HOST_PART_RE = /^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:\d{1,5})?$/
+// 统一回连地址：仅来自服务端可信配置 public_url（强制 https），不使用未信任的请求 Host 头
 
 function localIpv4() {
   try {
@@ -23,18 +20,16 @@ function shq(value) {
 
 function safeOrigin(ctx) {
   const cfg = config.data()
-  const raw = String((ctx && ctx.origin) || '')
-  const m = /^(https?):\/\/(.+)$/.exec(raw)
-  if (m && HOST_PART_RE.test(m[2]) && m[2].length <= 255) {
-    return m[1] + '://' + m[2]
+  if (cfg.public_url && /^https:\/\//.test(String(cfg.public_url))) {
+    try {
+      const u = new URL(String(cfg.public_url))
+      if (u.protocol === 'https:' && !u.username && !u.password) {
+        return u.origin
+      }
+    } catch (e) {}
   }
-  // 异常 Host 回退：优先配置域名，其次本机 IPv4 + 配置端口
-  const scheme = cfg.ssl ? 'https' : 'http'
-  const port = parseInt(cfg.port, 10) || 51221
-  if (cfg.domain) {
-    return scheme + '://' + String(cfg.domain).replace(/[^A-Za-z0-9._-]/g, '') + ':' + port
-  }
-  return scheme + '://' + localIpv4() + ':' + port
+  // 尚未配置 public_url 时仅在本机内部使用（公网回连必须显式配置 public_url 与签发证书）
+  return 'https://127.0.0.1:' + (parseInt(cfg.port, 10) || 51221)
 }
 
 module.exports = { safeOrigin, shq, localIpv4 }

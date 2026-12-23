@@ -80,7 +80,7 @@ module.exports = {
         ttl_days: DISCOVER_TTL_MS / (24 * 60 * 60 * 1000),
         push_url: safeOrigin(ctx) + '/client/push/' + key,
         install_url: safeOrigin(ctx) + '/client/install/' + key,
-        install_command: 'wget --no-check-certificate -T 30 -t 1 -qO- ' + shq(safeOrigin(ctx) + '/client/install/' + key) + ' | bash',
+        install_command: '[只读模式] 请下载受控离线探针安装包进行安装',
         nodes: data,
         banned: banned
       }

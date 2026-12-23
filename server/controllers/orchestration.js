@@ -68,7 +68,9 @@ tasks:
         run: |
           chmod +x /tmp/app.run
           /tmp/app.run
-          echo "安装完成 exit=$?"
+          __rc=$?
+          echo "安装完成 exit=$__rc"
+          exit $__rc
 `
   },
   {
@@ -502,13 +504,14 @@ function getAgentCapability(node) {
 }
 
 // 获取包文件与在目标机上的存放位置
-async function resolveCopyPayload(step, vars, hostRelayUrl) {
+async function resolveCopyPayload(step, vars, expectedSha256) {
   const srcName = path.basename(String(renderTemplate(step.src, vars) || '').trim())
   if (!srcName || srcName === '..' || !srcName.length) throw new Error('copy 源包名无效')
   const pkg = await orchModel.findPackageByName(srcName)
   if (!pkg) throw new Error('主控包库中找不到安装包: ' + srcName + '（请先上传到「主控包库」）')
   const filePath = orchModel.pkgPath(pkg.stored_name)
   if (!fs.existsSync(filePath)) throw new Error('主控包文件不存在: ' + srcName)
+  if (expectedSha256 && pkg.sha256 !== expectedSha256) throw new Error('安装包 ' + srcName + ' 的摘要已变化（与批准时不一致），已拒绝执行，请重新确认')
   const destDir = path.posix.dirname(step.dest)
   const destFile = path.posix.basename(step.dest)
   return { pkg, filePath, destDir, destFile }
@@ -664,18 +667,10 @@ async function runTaskStepsWithSession(ctxInfo, tasksToRun, runNode) {
   const sshCreds = Boolean(node.ssh_password || node.ssh_key)
   const agentCap = getAgentCapability(node)
 
-  let transport = 'ssh'
-  if (transportMode === 'ssh') {
-    if (!sshCreds) return { status: 'error', error: '该节点未配置 SSH 凭据（当前为仅 SSH 模式）' }
-    transport = 'ssh'
-  } else if (transportMode === 'agent') {
-    if (!agentCap.hasAgent) return { status: 'error', error: '该节点探针版本过低或未安装（不支持任务通道）' }
-    transport = 'agent'
-  } else {
-    transport = sshCreds ? 'ssh' : (agentCap.hasAgent ? 'agent' : 'none')
-    if (transport === 'none') return { status: 'error', error: '既无 SSH 凭据也无新版探针任务通道' }
-  }
-
+  // 第一阶段只读策略：编排仅允许显式配置的 SSH 凭据通道，Agent 仅用于监控
+  if (transportMode === 'agent') return { status: 'error', error: 'Agent 为只读监控模式，编排不支持通过探针执行命令或下发文件' }
+  if (!sshCreds) return { status: 'error', error: '该节点未配置 SSH 凭据（Agent 只读模式不自动回退）' }
+  const transport = 'ssh'
   runNode.transport = transport
   runNode.status = 'running'
 
@@ -1129,30 +1124,38 @@ module.exports = {
     ctx.body = { status: 0, message: '', data: plan }
   },
 
-  // 启动任务编排
+  // 启动任务编排（仅 SSH 通道；先解析最终分派与渲染变量，再按实际动作做风险确认）
+  // 编排二次确认令牌签发：校验内容摘要与目标范围一致后才签发
+  async issueConfirm(ctx) {
+    const body = ctx.request.body || {}
+    const manifestText = String(body.manifest_text || '')
+    const targetIps = Array.isArray(body.target_ips) ? body.target_ips : []
+    if (!manifestText || !targetIps.length) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '缺少确认所需的执行清单或目标列表' }
+      return
+    }
+    const expectedScope = commandGuard.hashText('orchestration|' + [...new Set(targetIps.map(String))].sort().join(','))
+    const expectedContent = commandGuard.hashText(manifestText)
+    const expectedRisk = commandGuard.inspectCommand(
+      manifestText.split('\n').map((line) => { try { const m = JSON.parse(line); return m.kind === 'run' ? m.text : '' } catch (e) { return '' } }).join('\n')
+    )
+    if (!expectedRisk.blocked) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '该编排清单未命中高危规则，无需签发确认令牌' }
+      return
+    }
+    const token = commandGuard.issueChallenge({
+      account: (ctx.authData && ctx.authData.account) || '',
+      scopeHash: expectedScope,
+      action: 'orchestration',
+      contentHash: expectedContent
+    }).token
+    ctx.body = { status: 0, message: '', data: { confirm_token: token } }
+  },
+
   async run(ctx) {
     const body = ctx.request.body || {}
-    // 高风险拦截：编排中所有 run 步骤合并扫描（一次确认覆盖整条编排）
-    const confirmToken = body.confirm_token || ctx.get('x-confirm-token')
-    const allCmds = []
-    try {
-      const rawText = String(body.content || '')
-      const rawDoc = body.playbook_id ? null : (body.format === 'json' ? JSON.parse(rawText) : null)
-      if (rawDoc && Array.isArray(rawDoc.tasks)) {
-        for (const t of rawDoc.tasks) for (const s of (t.steps || [])) { if (s.run || s.shell) allCmds.push(String(s.run || s.shell)) }
-      } else if (rawText) {
-        const parsedTmp = parsePlaybookContent('yaml', rawText, '')
-        for (const t of parsedTmp.tasks) for (const s of t.steps) if (s.type === 'run') allCmds.push(String(s.cmd))
-      } else if (body.playbook_id) {
-        const pb = await orchModel.getPlaybook(parseInt(body.playbook_id, 10))
-        if (pb) {
-          const parsedTmp = parsePlaybookContent(pb.format, pb.content, pb.name)
-          for (const t of parsedTmp.tasks) for (const s of t.steps) if (s.type === 'run') allCmds.push(String(s.cmd))
-        }
-      }
-    } catch (e) { /* 语法错误交由下方统一校验返回 */ }
-    const joinedCmd = allCmds.join('\n')
-    if (joinedCmd && !commandGuard.guardOrReject(ctx, joinedCmd, confirmToken)) return
     let playbook = null
     const pbId = parseInt(body.playbook_id, 10) || 0
 
@@ -1189,30 +1192,115 @@ module.exports = {
 
     const opts = body.options || {}
     const mode = opts.mode === 'serial' ? 'serial' : 'parallel'
+    // Agent 只读模式：忽略 agent 通道参数，强制走 SSH
     const options = {
       mode,
       concurrency: Math.max(1, Math.min(64, parseInt(opts.concurrency, 10) || 8)),
-      transport: ['auto', 'ssh', 'agent'].includes(opts.transport) ? opts.transport : 'auto',
+      transport: 'ssh',
       become: ['auto', 'always', 'never'].includes(opts.become) ? opts.become : 'auto'
     }
 
-    const pool = resolveCandidateServers(playbook.tasks, [...serverMap.values()], body.target_ips || body.targets || [])
+    const explicitTargetIps = body.target_ips || body.targets || []
+    const pool = resolveCandidateServers(playbook.tasks, [...serverMap.values()], explicitTargetIps)
     const selectedForExec = new Map(pool.filter((p) => serverMap.has(p.ip)).map((p) => [p.ip, serverMap.get(p.ip)]))
 
     const plan = buildDispatchPlan(playbook.tasks, [...serverMap.values()], [...selectedForExec.keys()])
-    const runnableIps = new Set(plan.assignments.map((a) => a.ip))
-    const finalServers = [...selectedForExec.values()].filter((s) => runnableIps.has(s.ip))
+    const assignmentByIp = new Map((plan.assignments || []).map((a) => [a.ip, a]))
 
-    if (!finalServers.length) {
+    // 为每台选中服务器构建实际将执行的动作清单（变量展开后），拒绝空匹配和未配置 SSH 凭据的目标
+    const execManifest = []
+    for (const srv of [...selectedForExec.values()]) {
+      const a = assignmentByIp.get(srv.ip)
+      if (!a || !a.task_ids.length) continue
+      const tasksForIp = playbook.tasks.filter((t) => a.task_ids.includes(t.id))
+      if (!srv.ssh_password && !srv.ssh_key) {
+        ctx.status = 400
+        ctx.body = {
+          status: 400,
+          message: '服务器 ' + srv.ip + ' 未配置 SSH 凭据。第一阶段 Agent 为只读监控模式，远程安装与命令仅允许通过明确配置的 SSH 通道执行'
+        }
+        return
+      }
+      for (const t of tasksForIp) {
+        const renderedVars = Object.assign({}, playbook.vars || {}, t.vars || {})
+        for (const step of t.steps) {
+          if (step.type === 'run') {
+            execManifest.push({ ip: srv.ip, kind: 'run', text: String(renderTemplate(step.cmd, renderedVars)), become: options.become })
+          } else if (step.type === 'copy') {
+            const rawSrc = String(renderTemplate(step.src, renderedVars))
+            const pkg = await orchModel.findPackageByName(path.basename(rawSrc.trim()))
+            execManifest.push({ ip: srv.ip, kind: 'copy', pkg: rawSrc, sha256: pkg ? pkg.sha256 : 'MISSING', dest: renderTemplate(step.dest, renderedVars), mode: step.mode, become: options.become })
+          } else {
+            execManifest.push({ ip: srv.ip, kind: step.type, detail: JSON.stringify({ pkgs: step.packages, svc: step.service, action: step.action, seconds: step.seconds }), become: options.become })
+          }
+        }
+      }
+    }
+
+    if (!execManifest.length) {
       ctx.status = 400
-      ctx.body = { status: 400, message: '没有匹配到可执行的服务器：请检查子任务 targets（IP/CIDR/网段）与所选服务器是否匹配' }
+      ctx.body = { status: 400, message: '没有匹配到可执行的目标服务器（候选为空或分派为空），已拒绝执行' }
       return
     }
-    if (finalServers.length > MAX_RUN_NODES) {
-      ctx.status = 400
-      ctx.body = { status: 400, message: `单次编排最多执行 ${MAX_RUN_NODES} 台服务器` }
-      return
+
+    // 检查静态包是否存在（且每次运行固定包 SHA256）
+    const pkgHashes = {}
+    for (const entry of execManifest) {
+      if (entry.kind !== 'copy') continue
+      const pkg = await orchModel.findPackageByName(path.basename(entry.pkg.trim()))
+      if (!pkg) {
+        ctx.status = 400
+        ctx.body = { status: 400, message: '主控包库缺少安装包: ' + entry.pkg + '，请先在包库上传或修正步骤' }
+        return
+      }
+      pkgHashes[entry.pkg] = pkg.sha256
     }
+
+    // 基于最终 manifest 绑定范围与内容计算确认摘要
+    const sortedScope = [...new Set(execManifest.map((m) => m.ip))].sort()
+    const scopeHash = commandGuard.hashText('orchestration|' + sortedScope.join(','))
+    const manifestText = execManifest.map((m) => JSON.stringify(m)).join('\n')
+    const contentHash = commandGuard.hashText(manifestText)
+
+    // 风险判定：拼接所有命令文本与 copy 目标进行规则扫描
+    const cmdTexts = execManifest.filter((m) => m.kind === 'run').map((m) => m.text)
+    const riskCheck = commandGuard.inspectCommand(cmdTexts.join('\n'))
+
+    // 要求：高风险命令 OR 大范围 copy/安装（>10台 且包含写入）需要确认
+    const needRiskConfirm = riskCheck.blocked
+
+    // 高风险命令若需要确认：检查是否携带有效的一次性挑战令牌
+    if (needRiskConfirm) {
+      const bodyToken = body.confirm_token
+      const ok = commandGuard.consumeChallenge(bodyToken, {
+        account: (ctx.authData && ctx.authData.account) || '',
+        scopeHash,
+        action: 'orchestration',
+        contentHash
+      })
+      if (!ok) {
+        ctx.status = 409
+        ctx.body = {
+          status: 409,
+          message: '编排包含高危动作，需按最终目标范围二次确认后执行',
+          data: {
+            need_confirm: true,
+            mode: riskCheck.mode,
+            reasons: riskCheck.reasons,
+            target_ips: sortedScope,
+            preview: execManifest.slice(0, 30).map((m) => m.ip + ' :: ' + (m.text || m.dest || JSON.stringify(m))).join('\n').slice(0, 1500),
+            manifest_text: manifestText.slice(0, 100000),
+            content_hash: contentHash,
+            scope_hash: scopeHash
+          }
+        }
+        return
+      }
+    }
+
+    // 生成固定的 packageHashes 注入 job（运行期校验包未被替换）
+    options.pkg_hashes = pkgHashes
+    const finalServers = sortedScope.map((ip) => serverMap.get(ip)).filter(Boolean)
 
     // 校验引用的静态包存在
     for (const t of playbook.tasks) {

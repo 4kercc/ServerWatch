@@ -242,7 +242,20 @@ const TOOLS = [
   }
 ]
 
+const READONLY_TOOLS = new Set(["list_nodes","get_node","list_inspection_reports","list_vulnerability_reports","get_report"])
+const VISIBLE_TOOLS = TOOLS.filter((t) => READONLY_TOOLS.has(t.name))
+
+function sanitizeSnapshot(snapshot) {
+  const copy = JSON.parse(JSON.stringify(snapshot || {}))
+  delete copy.sync_token
+  delete copy.token
+  return copy
+}
+
 async function callTool(name, args) {
+  if (!READONLY_TOOLS.has(name)) {
+    throw new Error('只读安全模式下该 MCP 工具未开放: ' + String(name))
+  }
   args = args || {}
   switch (name) {
     case 'list_nodes': {
@@ -259,7 +272,7 @@ async function callTool(name, args) {
         isp: node.isp || '',
         remark: node.remark || '',
         update_interval: node.update_interval,
-        snapshot: node.snapshot || {}
+        snapshot: sanitizeSnapshot(node.snapshot || {})
       })
     }
 
@@ -398,7 +411,7 @@ async function handleRequest(req) {
       return rpcResult(id, {})
 
     case 'tools/list':
-      return rpcResult(id, { tools: TOOLS })
+      return rpcResult(id, { tools: VISIBLE_TOOLS })
 
     case 'tools/call': {
       const params = req.params || {}

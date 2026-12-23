@@ -11,8 +11,9 @@ export default function Setting() {
   const [form, setForm] = useState({
     username: '',
     password: '',
+    current_password: '',
     port: 51221,
-    guest_mode: true,
+    guest_mode: false,
     alert: {
       fail_count: 3,
       offline_duration: 100,
@@ -79,12 +80,13 @@ export default function Setting() {
         if (res && res.data) {
           const d = res.data
           const a = d.alert || {}
-          setMcpKey(d.mcp_key || '')
+          setMcpKey('')
           setForm({
             username: d.username || 'admin',
-            password: d.password || '',
+            password: '',
+            current_password: '',
             port: d.port || 51221,
-            guest_mode: d.guest_mode !== false,
+            guest_mode: Boolean(d.guest_mode),
             alert: {
               fail_count: a.fail_count ?? 3,
               offline_duration: a.offline_duration ?? 100,
@@ -118,21 +120,42 @@ export default function Setting() {
     setSuccess('')
 
     try {
-      const res = await http.post('/api/setting', {
+      const payload = {
         username: form.username,
-        password: form.password,
         port: parseInt(form.port) || 51221,
         guest_mode: form.guest_mode,
         alert: form.alert
-      })
+      }
+      if (form.password) {
+        if (!form.current_password) {
+          setError('修改管理员密码前，请先填写「当前密码」验证身份')
+          setSaving(false)
+          return
+        }
+        if (form.password.length < 12) {
+          setError('新密码长度至少为 12 位')
+          setSaving(false)
+          return
+        }
+        payload.password = form.password
+        payload.current_password = form.current_password
+      }
 
+      const res = await http.post('/api/setting', payload)
       if (res && res.status === 0) {
-        showSuccess('系统配置与告警规则已成功保存并即时生效！')
+        if (res.data && res.data.reauth_required) {
+          localStorage.removeItem('token')
+          window.alert('密码或账号已修改，原有登录会话已全部撤销，请使用新凭据重新登录。')
+          window.location.href = '/signin'
+          return
+        }
+        setForm(prev => ({ ...prev, password: '', current_password: '' }))
+        showSuccess('系统配置已成功保存！')
       } else {
         setError(res?.message || '保存设置失败')
       }
     } catch (err) {
-      setError('网络异常，保存失败')
+      setError(err.response?.data?.message || '保存失败，请检查当前密码与输入格式')
     } finally {
       setSaving(false)
     }
@@ -615,12 +638,24 @@ export default function Setting() {
                     />
                   </div>
 
-                  {/* 密码 */}
+                  {/* 当前密码（仅在改密/改账号时填写） */}
                   <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground">管理员安全密码</label>
+                    <label className="text-xs font-semibold text-foreground">当前密码（修改密码或账号时必填）</label>
                     <input
                       type="password"
-                      required
+                      autoComplete="current-password"
+                      placeholder="不改密码时无需填写"
+                      value={form.current_password}
+                      onChange={(e) => setForm({ ...form, current_password: e.target.value })}
+                      className="w-full px-3.5 py-2 text-sm bg-background border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-primary transition"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-foreground">新管理员密码（留空不修改，至少 12 位）</label>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder="留空保持当前密码不变"
                       value={form.password}
                       onChange={(e) => setForm({ ...form, password: e.target.value })}
                       className="w-full px-3.5 py-2 text-sm bg-background border border-border rounded-lg focus:outline-none focus:ring-1 focus:ring-primary transition"
@@ -639,7 +674,7 @@ export default function Setting() {
                       onChange={(e) => setForm({ ...form, port: parseInt(e.target.value) || 51221 })}
                       className="w-full px-3.5 py-2 text-sm bg-background border border-border rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-primary transition"
                     />
-                    <p className="text-[11px] text-muted-foreground">更改端口后服务端监听器将自动重启绑定新端口。</p>
+                    <p className="text-[11px] text-muted-foreground">第一阶段仅允许 HTTPS 安全连接，修改端口后请使用本地服务管理命令重启。</p>
                   </div>
 
                 </div>
@@ -652,7 +687,7 @@ export default function Setting() {
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary/10 text-primary font-mono">HTTP</span>
                   </div>
                   <p className="text-[11px] text-muted-foreground leading-relaxed">
-                    标准 MCP（JSON-RPC 2.0）端点，支持 initialize / tools/list / tools/call。可用于节点列表、单机/批量命令执行、巡检报告与漏洞扫描报告。
+                    标准 MCP（JSON-RPC 2.0）端点（HTTPS）。仅支持读取节点信息与已有报告，不提供任何命令执行或触发任务的能力。
                   </p>
 
                   <div className="space-y-1.5">
@@ -673,32 +708,12 @@ export default function Setting() {
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="text-[11px] font-medium text-muted-foreground">MCP Key</label>
-                    <div className="flex items-center gap-2">
-                      <code className="flex-1 px-3 py-2 text-xs bg-background border border-border rounded-lg font-mono text-foreground truncate select-all">
-                        {showMcpKey ? (mcpKey || '未生成') : '••••••••••••••••••••••••'}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => setShowMcpKey(!showMcpKey)}
-                        className="px-2.5 h-9 rounded-lg border border-border bg-muted/40 hover:bg-muted text-[11px] text-muted-foreground hover:text-foreground transition flex-shrink-0"
-                      >
-                        {showMcpKey ? '隐藏' : '显示'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => copyMcp(mcpKey, 'key')}
-                        className="flex items-center justify-center h-9 w-9 rounded-lg border border-border bg-muted/40 hover:bg-muted transition flex-shrink-0"
-                        title="复制 MCP Key"
-                      >
-                        {copiedMcp === 'key' ? <Check className="h-4 w-4 text-emerald-500" /> : <Copy className="h-4 w-4 text-muted-foreground" />}
-                      </button>
+                    <label className="text-[11px] font-medium text-muted-foreground">MCP 运行模式</label>
+                    <div className="p-3 rounded-lg bg-muted/40 border border-border text-xs text-muted-foreground">
+                      <b className="text-emerald-500">第一阶段只读安全模式</b>：仅开放 5 个只读工具（节点列表、节点详情、巡检/漏洞报告列表与读取）。
+                      命令执行、批量命令、主动巡检与主动漏洞扫描工具已全部关闭。MCP Key 不在网页中明文显示，可在主控服务器上以 root 执行 <code className="font-mono">./serverwatch-linux print-mcp-key</code> 获取或执行 <code className="font-mono">rotate-secrets</code> 轮换。
                     </div>
                   </div>
-
-                  <p className="text-[11px] text-muted-foreground leading-relaxed">
-                    客户端请求头：<code className="font-mono text-foreground">Authorization: Bearer &lt;MCP Key&gt;</code>；也可使用 <code className="font-mono">X-MCP-Key</code> 头或 <code className="font-mono">?key=</code> 查询参数。
-                  </p>
                 </div>
               </div>
             )}
