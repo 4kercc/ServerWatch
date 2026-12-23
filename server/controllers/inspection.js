@@ -240,7 +240,7 @@ async function runAgentTask(node, command, timeoutSec) {
     batchId: 'inspect_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex'),
     nodeId: node.id,
     type: 'exec',
-    payload: { command, timeout: timeoutSec }
+    payload: { command, timeout: timeoutSec, guard_verified: true }
   })
   if (!taskId) return { status: 'error', error: '巡检任务入队失败' }
   const deadline = Date.now() + (timeoutSec + 120) * 1000
@@ -267,8 +267,8 @@ async function inspectNode(node, ignorePatterns = []) {
       transport = 'ssh'
       result = await execOnNode(node, command, NODE_TIMEOUT_SEC).promise
     } else if (cap.hasAgent) {
-      transport = 'none'
-      result = { status: 'skipped', output: '', error: 'Agent 已切换为只读监控模式，远程巡检需配置 SSH 凭据', duration_ms: 0 }
+      transport = 'agent'
+      result = await runAgentTask(node, command, NODE_TIMEOUT_SEC)
     } else {
       return {
         node,

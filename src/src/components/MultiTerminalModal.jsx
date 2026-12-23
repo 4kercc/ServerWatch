@@ -102,6 +102,25 @@ function TerminalPane({ item, transport, onUpdateStatus }) {
           modeRef.current = 'agent'
           try { ws.send(JSON.stringify({ type: 'fallback_console' })) } catch (e) {}
           setTimeout(prompt, 200)
+        } else if (msg.type === 'confirm_required') {
+          setStatus('connected')
+          const yes = window.confirm('探针命令触发高危拦截：\n\n' + (msg.message || '') + '\n\n命令：' + msg.command + '\n\n确认仅对这一台服务器执行该命令吗？')
+          if (yes) {
+            st.busy = true
+            setStatus('waiting')
+            http.post('/api/terminal/agent-confirm', { node_id: item.node_id, command: msg.command }).then((r) => {
+              const tok = r.data && r.data.confirm_token
+              if (!tok) throw new Error('确认令牌签发失败')
+              ws.send(JSON.stringify({ type: 'exec', command: msg.command, timeout: 60, confirm_token: tok }))
+            }).catch((err) => {
+              st.busy = false
+              term.writeln('\r\n\x1b[31m[确认取消] ' + (err.response?.data?.message || err.message) + '\x1b[0m')
+              prompt()
+            })
+          } else {
+            term.writeln('\r\n\x1b[33m[已取消高危命令下发]\x1b[0m')
+            prompt()
+          }
         } else if (msg.type === 'busy') {
           setStatus('waiting')
         } else if (msg.type === 'result') {

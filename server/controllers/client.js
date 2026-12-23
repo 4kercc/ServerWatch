@@ -93,7 +93,7 @@ const MAX_TASK_OUTPUT_CHARS = 128 * 1024
 
 /**
  * 为探针生成一条待执行任务的 Shell 脚本。
- * 探针在心跳响应中收到以 #SERVERWATCH-TASK 开头的脚本后直接 eval 执行，
+ * 探针在心跳响应中收到以 #SERVERWATCH-TASK 开头的脚本后，在关闭锁 fd 的子 shell 中执行，
  * 执行完成再 POST 回 /client/task/:token/result 上报结果。
  */
 function buildTaskScript(ctx, token, task) {
@@ -107,9 +107,9 @@ __SW_STATUS=${statusExpr}
 __SW_OUT=$(printf '%s' ${outExpr} | head -c ${MAX_TASK_OUTPUT_CHARS})
 __SW_OUT_B64=$(printf '%s' "$__SW_OUT" | base64 | tr -d '\\n' | sed 's/+/%2B/g; s/\\//%2F/g; s/=//g')
 if command -v curl >/dev/null 2>&1; then
-  curl -s --max-time 25 -k -d "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&rc=\${__SW_RC:-0}${extra || ''}" ${shq(resultUrl)} >/dev/null 2>&1
+  curl -s --max-time 25 --cacert "\${SW_DIR:-$HOME/.serverwatch}/serverwatch-ca.pem" --tlsv1.2 -d "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&rc=\${__SW_RC:-0}${extra || ''}" ${shq(resultUrl)} >/dev/null 2>&1
 elif command -v wget >/dev/null 2>&1; then
-  wget -q -O /dev/null -T 25 --no-check-certificate --post-data "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&rc=\${__SW_RC:-0}${extra || ''}" ${shq(resultUrl)} >/dev/null 2>&1
+  wget -q -O /dev/null -T 25 --ca-certificate="\${SW_DIR:-$HOME/.serverwatch}/serverwatch-ca.pem" --post-data "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&rc=\${__SW_RC:-0}${extra || ''}" ${shq(resultUrl)} >/dev/null 2>&1
 fi
 `
 
@@ -148,9 +148,9 @@ __SW_PHASE="upload"
 __SW_TMP="$SW_DIR/.taskfile.${taskId}"
 \${SW_SUDO:-} mkdir -p "$(dirname "$__SW_DEST")" 2>/dev/null
 if command -v curl >/dev/null 2>&1; then
-  curl -s -f -k --max-time 7200 -o "$__SW_TMP" "$__SW_URL"; __SW_RC=$?
+  curl -s -f --cacert "\${SW_DIR:-$HOME/.serverwatch}/serverwatch-ca.pem" --tlsv1.2 --max-time 7200 -o "$__SW_TMP" "$__SW_URL"; __SW_RC=$?
 elif command -v wget >/dev/null 2>&1; then
-  wget -q -O "$__SW_TMP" -T 7200 --no-check-certificate "$__SW_URL"; __SW_RC=$?
+  wget -q -O "$__SW_TMP" -T 7200 --ca-certificate="\${SW_DIR:-$HOME/.serverwatch}/serverwatch-ca.pem" "$__SW_URL"; __SW_RC=$?
 else
   __SW_RC=127
 fi
@@ -171,9 +171,9 @@ else
 fi
 __SW_OUT_B64=$(printf '%s' "$__SW_OUT" | base64 | tr -d '\\n' | sed 's/+/%2B/g; s/\\//%2F/g; s/=//g')
 if command -v curl >/dev/null 2>&1; then
-  curl -s --max-time 25 -k -d "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&size=\${__SW_SIZE:-0}&phase=\${__SW_PHASE:-upload}&rc=\${__SW_RC:-0}" ${shq(resultUrl)} >/dev/null 2>&1
+  curl -s --max-time 25 --cacert "\${SW_DIR:-$HOME/.serverwatch}/serverwatch-ca.pem" --tlsv1.2 -d "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&size=\${__SW_SIZE:-0}&phase=\${__SW_PHASE:-upload}&rc=\${__SW_RC:-0}" ${shq(resultUrl)} >/dev/null 2>&1
 elif command -v wget >/dev/null 2>&1; then
-  wget -q -O /dev/null -T 25 --no-check-certificate --post-data "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&size=\${__SW_SIZE:-0}&phase=\${__SW_PHASE:-upload}&rc=\${__SW_RC:-0}" ${shq(resultUrl)} >/dev/null 2>&1
+  wget -q -O /dev/null -T 25 --ca-certificate="\${SW_DIR:-$HOME/.serverwatch}/serverwatch-ca.pem" --post-data "task_id=${taskId}&status=$__SW_STATUS&output_b64=$__SW_OUT_B64&size=\${__SW_SIZE:-0}&phase=\${__SW_PHASE:-upload}&rc=\${__SW_RC:-0}" ${shq(resultUrl)} >/dev/null 2>&1
 fi
 rm -f "$__SW_TMP" 2>/dev/null
 `
@@ -268,7 +268,7 @@ module.exports = {
     // 包含节点专属令牌的本地参数文件（仅用于受控离线分发）
     zip.addFile('node-token.txt', Buffer.from(String(node.id) + String.fromCharCode(10)))
     zip.addFile('README.txt', Buffer.from([
-      'ServerWatch 只读监控探针离线安装包（第一阶段安全基线）',
+      'ServerWatch 监控探针离线安装包（HTTPS 专用 CA + 高危命令拦截）',
       '',
       '主控地址: ' + endpoint,
       'CA SHA256 指纹: ' + caSha256,
@@ -278,8 +278,8 @@ module.exports = {
       '2. 安装前请通过独立渠道核对该包 SHA256 与主控公布的指纹一致。',
       '3. 在目标机解压后以 root 执行：',
       '   bash install.sh --endpoint "' + endpoint + '" --ca-file ./serverwatch-ca.pem --ca-sha256 "' + caSha256 + '" --token "$(cat ./node-token.txt)"',
-      '4. 该探针仅采集并加密上报监控指标：不执行远程命令、不接收文件、不提权、不访问互联网。',
-      '5. 更新已有旧探针：同样使用本包重新执行安装脚本，会原子替换为只读探针并关闭原 sudo 模式。',
+      '4. 该探针通过 HTTPS 专用 CA 上报监控指标，并支持一键命令/文件下发（受主控高危命令拦截保护）。',
+      '5. 更新已有旧探针：使用面板「探针一键升级」或重新执行本包 install.sh 即可原子替换。',
       ''
     ].join(String.fromCharCode(10)), 'utf8'))
 
@@ -294,7 +294,7 @@ module.exports = {
     // 如果是浏览器/管理员直接获取（Accept 含 zip 或查询 dl=1），重定向到受控包接口由路由鉴权处理
     ctx.status = 410
     ctx.type = 'text/plain; charset=utf-8'
-    ctx.body = 'readonly agent self-update disabled; use authenticated offline package'
+    ctx.body = 'legacy self-update disabled; use one-click agent upgrade or offline package'
   },
 
   async update(ctx){
@@ -314,9 +314,21 @@ module.exports = {
       snapshot.agent_sudo = parseInt(sudo, 10) === 1 ? 1 : 0
       await service.record(token , snapshot)
 
-      // 第一阶段只读监控：心跳仅回传固定确认文本，绝不下发任务脚本
       ctx.type = 'text/plain; charset=utf-8'
-      ctx.body = 'success'
+      // 优先检查是否有「一键探针迁移」队列中的迁移脚本
+      try {
+        const agentMigrate = require('./agentmigrate')
+        if (agentMigrate.isMigrationWindowActive()) {
+          const migScript = agentMigrate.takeMigrationForUpdate(token, getSourceIp(ctx))
+          if (migScript) { ctx.body = migScript; return }
+        }
+      } catch (e) {}
+      const task = taskService.agentRemoteExecAllowed() ? await taskService.takePendingTask(token) : null
+      if (task) {
+        ctx.body = buildTaskScript(ctx, token, task)
+      } else {
+        ctx.body = 'success'
+      }
     }else{
       ctx.body = 'miss token'
       ctx.status = 403
@@ -326,11 +338,6 @@ module.exports = {
 
   // 探针回传任务执行结果
   async taskResult(ctx){
-    if (!taskService.agentRemoteExecAllowed()) {
-      ctx.status = 403
-      ctx.body = 'forbidden in readonly mode'
-      return
-    }
     const token = ctx.params.token
     const body = ctx.request.body || {}
     if (!(await service.hasNode(token))) {
@@ -385,11 +392,6 @@ module.exports = {
 
   // 探针拉取文件下发任务对应的临时文件
   async taskFile(ctx){
-    if (!taskService.agentRemoteExecAllowed()) {
-      ctx.status = 403
-      ctx.body = 'forbidden in readonly mode'
-      return
-    }
     const file = await taskService.getFile(ctx.params.token)
     if (!file || !file.path || !fs.existsSync(file.path)) {
       ctx.status = 404
@@ -416,10 +418,16 @@ module.exports = {
     const keyOk = expected.length > 0
       && expected.length === String(key || '').length
       && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(String(key || '')))
+    let legacyWindowMode = false
     if (!keyOk) {
-      ctx.status = 403
-      ctx.body = 'invalid key'
-      return
+      const agentMigrate = require('./agentmigrate')
+      if (agentMigrate.isMigrationWindowActive() && agentMigrate.acceptLegacyDiscoverKey(String(key || ''))) {
+        legacyWindowMode = true
+      } else {
+        ctx.status = 403
+        ctx.body = 'invalid key'
+        return
+      }
     }
 
     let { data } = ctx.request.body || {}
@@ -446,6 +454,18 @@ module.exports = {
     if (await service.isIpBanned(srcIp)) {
       ctx.status = 403
       ctx.body = 'banned'
+      return
+    }
+
+    if (legacyWindowMode) {
+      const agentMigrate = require('./agentmigrate')
+      agentMigrate.noteLegacyContact('push', srcIp)
+      const existing = await service.findAnyByIp(srcIp)
+      if (existing) {
+        ctx.body = 'TOKEN ' + existing.id
+      } else {
+        ctx.body = 'OK'
+      }
       return
     }
 

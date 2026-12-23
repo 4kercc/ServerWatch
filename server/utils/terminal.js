@@ -2,6 +2,8 @@ const crypto = require('crypto')
 const { Client } = require('ssh2')
 const { WebSocketServer } = require('ws')
 const nodeService = require('../models/node')
+const taskService = require('../models/task')
+const commandGuard = require('./command_guard')
 const vault = require('./vault')
 const config = require('../config')
 
@@ -43,12 +45,12 @@ async function createTicket(ctx) {
 
   const body = ctx.request.body || {}
   const nodeId = body.node_id || body.nodeId
-  const mode = body.mode === 'ssh' ? 'ssh' : 'agent'
+  const mode = body.mode === 'agent' ? 'agent' : (body.mode === 'pty' ? 'pty' : 'ssh')
 
-  // Agent 命令控制台、Agent PTY 在第一阶段全部禁用
-  if (mode !== 'ssh') {
+  // Agent PTY 反向长连接仍关闭；探针命令控制台（逐条命令下发 + 高危确认）开放
+  if (mode === 'pty') {
     ctx.status = 403
-    ctx.body = { status: 403, message: 'Agent 通道当前为只读监控模式，远程命令控制台与 PTY 已禁用' }
+    ctx.body = { status: 403, message: 'Agent PTY 长连接当前关闭，可选择探针命令控制台或 SSH 终端' }
     return
   }
 
@@ -58,17 +60,25 @@ async function createTicket(ctx) {
     ctx.body = { status: 404, message: '节点不存在' }
     return
   }
-  if (!node.ssh_password && !node.ssh_key) {
+  if (mode === 'ssh' && !node.ssh_password && !node.ssh_key) {
     ctx.status = 400
     ctx.body = { status: 400, message: '该节点未配置 SSH 凭据，无法使用 SSH 终端' }
     return
+  }
+  if (mode === 'agent') {
+    const ver = parseInt((node.snapshot || {}).agent_version, 10) || 0
+    if (!node.installed || ver < 2) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '该节点探针版本过低或未安装（需新版探针 v4），请先通过「探针一键升级」升级探针' }
+      return
+    }
   }
 
   cleanupTickets()
   const ticket = crypto.randomBytes(24).toString('hex')
   tickets.set(ticket, {
     nodeId: node.id,
-    mode: 'ssh',
+    mode,
     account: ctx.authData && ctx.authData.account,
     jti: ctx.authData && ctx.authData.jti,
     exp: ctx.authData && ctx.authData.exp,
@@ -80,7 +90,7 @@ async function createTicket(ctx) {
     message: '',
     data: {
       ticket,
-      mode: 'ssh',
+      mode,
       node: { id: node.index_id || node.id, label: node.label || '', ip: node.ip || '' }
     }
   }
@@ -202,16 +212,99 @@ function startSshSession(ws, node, common, authExpSec) {
   }
 }
 
+const AGENT_CONSOLE_TIMEOUT = 60
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function startAgentSession(ws, node, common, account) {
+  let busy = false
+  let currentTaskId = 0
+
+  send(ws, { type: 'ready', mode: 'agent', node: node.label, ip: node.ip })
+
+  ws.on('close', () => {
+    if (currentTaskId) {
+      taskService.completeTask(currentTaskId, 'cancelled', '', '终端会话已关闭').catch(() => {})
+    }
+  })
+
+  ws.on('message', async (raw) => {
+    common.resetIdle()
+    let msg
+    try { msg = JSON.parse(String(raw)) } catch (e) { return }
+    if (msg.type === 'resize') return
+    if (msg.type !== 'exec') return
+    if (busy) {
+      send(ws, { type: 'result', status: 'error', output: '', error: '上一条命令仍在执行，请稍候', duration_ms: 0 })
+      return
+    }
+    const command = String(msg.command || '').trim()
+    if (!command) return
+
+    // 高危命令拦截：验证绑定当前操作者与单节点的确认令牌
+    const scopeHash = commandGuard.hashText(String(node.id) + '|')
+    const action = 'agent_console'
+    const risk = commandGuard.inspectCommand(command)
+    if (risk.blocked) {
+      const ok = commandGuard.consumeChallenge(msg.confirm_token, {
+        account: account || '', scopeHash, action, contentHash: commandGuard.hashText(command)
+      })
+      if (!ok) {
+        send(ws, { type: 'confirm_required', command, message: '检测到高危命令：' + (risk.reasons || []).join('、') })
+        return
+      }
+    }
+
+    const timeoutSec = Math.max(1, Math.min(300, parseInt(msg.timeout, 10) || AGENT_CONSOLE_TIMEOUT))
+    busy = true
+    send(ws, { type: 'busy' })
+    const startedAt = Date.now()
+    try {
+      currentTaskId = await taskService.createTask({
+        batchId: 'term_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex'),
+        nodeId: node.id,
+        type: 'exec',
+        payload: { command, timeout: timeoutSec, guard_verified: true }
+      })
+      if (!currentTaskId) {
+        send(ws, { type: 'result', status: 'error', output: '', error: '任务入队失败（Agent 通道可能已关闭）', duration_ms: 0 })
+        return
+      }
+      const deadline = Date.now() + (timeoutSec + 90) * 1000
+      while (Date.now() < deadline) {
+        await sleep(1000)
+        const task = await taskService.getTask(currentTaskId)
+        if (!task) break
+        if (['success', 'error', 'timeout', 'cancelled'].includes(task.status)) {
+          send(ws, {
+            type: 'result',
+            status: task.status,
+            output: task.output || '',
+            error: task.error || '',
+            duration_ms: Date.now() - startedAt
+          })
+          return
+        }
+      }
+      await taskService.completeTask(currentTaskId, 'timeout', '', '等待探针执行超时')
+      send(ws, { type: 'result', status: 'timeout', output: '', error: '等待探针执行超时（探针可能离线）', duration_ms: Date.now() - startedAt })
+    } catch (e) {
+      send(ws, { type: 'result', status: 'error', output: '', error: e.message || '执行异常', duration_ms: Date.now() - startedAt })
+    } finally {
+      busy = false
+      currentTaskId = 0
+    }
+  })
+}
+
 async function handleConnection(ws, info) {
   const common = setupCommon(ws)
-  if (info.mode !== 'ssh') {
-    send(ws, { type: 'error', message: 'Agent 远程终端已禁用（第一阶段只读监控）' })
-    try { ws.close(4403, 'readonly') } catch (e) {}
-    return
-  }
   const node = await nodeService.getNodeMetaById(info.nodeId)
   if (!node) { send(ws, { type: 'error', message: '节点不存在' }); try { ws.close() } catch (e) {} return }
-  startSshSession(ws, node, common, info.exp)
+  if (info.mode === 'agent') {
+    startAgentSession(ws, node, common, info.account)
+  } else {
+    startSshSession(ws, node, common, info.exp)
+  }
 }
 
 function attach(server) {
@@ -266,4 +359,37 @@ function attach(server) {
   }, 30000).unref()
 }
 
-module.exports = { attach, createTicket, revokeAll }
+
+// 探针命令控制台一次性放行令牌签发（绑定当前操作者与指定节点）
+async function issueConsoleConfirm(ctx) {
+  const body = ctx.request.body || {}
+  const command = String(body.command || '')
+  const nodeId = body.node_id || body.nodeId
+  if (!command || !nodeId) {
+    ctx.status = 400
+    ctx.body = { status: 400, message: '缺少命令或节点 ID' }
+    return
+  }
+  const node = await nodeService.getNodeMetaById(nodeId)
+  if (!node) {
+    ctx.status = 404
+    ctx.body = { status: 404, message: '节点不存在' }
+    return
+  }
+  const risk = commandGuard.inspectCommand(command)
+  if (!risk.blocked) {
+    ctx.status = 400
+    ctx.body = { status: 400, message: '该命令未命中高危规则，无需确认' }
+    return
+  }
+  const scopeHash = commandGuard.hashText(String(node.id) + '|')
+  const token = commandGuard.issueChallenge({
+    account: (ctx.authData && ctx.authData.account) || '',
+    scopeHash,
+    action: 'agent_console',
+    contentHash: commandGuard.hashText(command)
+  }).token
+  ctx.body = { status: 0, message: '', data: { confirm_token: token } }
+}
+
+module.exports = { attach, createTicket, issueConsoleConfirm, revokeAll }

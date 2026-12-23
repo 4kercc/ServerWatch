@@ -135,7 +135,7 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
   }
 
   const [tab, setTab] = useState('command') // command | file
-  const [transportMode, setTransportMode] = useState('ssh') // auto | ssh | agent
+  const [transportMode, setTransportMode] = useState('auto') // auto | ssh | agent
   const [selected, setSelected] = useState(() => new Set())
   const [search, setSearch] = useState('')
   const [locationFilter, setLocationFilter] = useState('all')
@@ -698,10 +698,12 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
               onChange={(e) => setTransportMode(e.target.value)}
               className="border border-border rounded-md px-2 py-1 bg-background text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             >
-              <option value="ssh">仅 SSH（Agent 已只读）</option>
+              <option value="auto">自动（优先 SSH，无 SSH 走探针）</option>
+              <option value="agent">仅探针（Agent 一键下发）</option>
+              <option value="ssh">仅 SSH</option>
             </select>
             <span className="text-[11px] text-muted-foreground">
-              Agent 已切换为只读监控通道，不接收远程任务；命令与文件下发仅针对已配置 SSH 凭据的节点。未配置凭据的探针节点将直接拒绝。
+              探针通道与 SSH 等价，命令与文件上传均受右上角「高危命令拦截」保护；旧版探针可先在「自动发现中心 → 探针一键升级」迁移。
             </span>
           </div>
 

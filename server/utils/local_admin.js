@@ -124,7 +124,7 @@ function migrateData(oldDir) {
     c.guest_mode = false
     c.ssl = true
     if (!c.public_url || !String(c.public_url).startsWith('https://')) c.public_url = ''
-    c.security_policy = { agent_readonly: true, allow_agent_pty: false, mcp_readonly: true, terminal_allow_ssh: true, force_https: true }
+    c.security_policy = { agent_readonly: false, allow_agent_pty: false, mcp_readonly: true, terminal_allow_ssh: true, force_https: true }
     atomicWriteJson(cfgPath, c)
   }
   fs.chmodSync(dst, 0o700)

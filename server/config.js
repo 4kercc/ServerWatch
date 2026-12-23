@@ -149,18 +149,21 @@ function init(instance) {
     cfg.password_hash = scryptHashSync(legacyPlainPassword)
   }
 
-  // 第一阶段默认安全策略：Agent 只读、MCP 只读、PTY 关闭、自动巡检/漏洞定时关闭
+  // 安全策略：Agent 任务通道开放（配 command_guard 高危拦截），MCP 保持只读、Agent PTY 默认关闭、强制 HTTPS
   cfg.security_policy = Object.assign({
-    agent_readonly: true,
+    agent_readonly: false,
     allow_agent_pty: false,
     mcp_readonly: true,
     terminal_allow_ssh: true,
     force_https: true
   }, cfg.security_policy || {})
-  cfg.security_policy.agent_readonly = true
+  if (cfg.security_policy.agent_readonly === undefined || cfg.security_policy.agent_readonly === null) {
+    cfg.security_policy.agent_readonly = false
+  }
+  cfg.security_policy.agent_readonly = cfg.security_policy.agent_readonly === true
   cfg.security_policy.allow_agent_pty = false
   cfg.security_policy.mcp_readonly = true
-  cfg.security_policy.terminal_allow_ssh = false
+  cfg.security_policy.terminal_allow_ssh = true
   cfg.security_policy.force_https = true
 
   // 首次或没有可信 public_url 时自动生成；强制 HTTPS
@@ -206,6 +209,7 @@ function launcher(current, isNew = false) {
   server.on('listening', () => {})
 
   require('./utils/terminal').attach(server)
+  require('./controllers/agentmigrate').attachPortDispatcher(server)
 
   const u = new URL(current.public_url)
   console.log(new Date().toISOString())
@@ -258,8 +262,9 @@ async function save(d) {
   delete merged.password
   merged.ssl = true
   merged.security_policy = Object.assign({}, cfg.security_policy, d && d.security_policy ? d.security_policy : {}, {
-    agent_readonly: true, allow_agent_pty: false, mcp_readonly: true, terminal_allow_ssh: true, force_https: true
+    allow_agent_pty: false, mcp_readonly: true, terminal_allow_ssh: true, force_https: true
   })
+  merged.security_policy.agent_readonly = merged.security_policy.agent_readonly === true
   merged.vulnscan = Object.assign({}, cfg.vulnscan, merged.vulnscan || {})
 
   const changedJwt = merged.jwt_secret !== cfg.jwt_secret

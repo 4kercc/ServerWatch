@@ -172,11 +172,30 @@ test('设置接口不返回任何密码、哈希或密钥', async () => {
   assert.equal(ctx.body.data.password_configured, true)
 })
 
-test('Agent 任务队列强制只读，无任何任务入队或领取', async () => {
-  const tid = await taskService.createTask({ batchId: 'b1', nodeId: 'node-1', type: 'exec', payload: { command: 'id' } })
-  assert.equal(tid, 0, '只读模式下任务不得入队')
-  const t = await taskService.takePendingTask('node-1')
-  assert.equal(t, null, '只读模式下不得领取任务')
+test('Agent 任务队列默认开放下发，高危命令未经确认纵深拦截，策略开关可切只读', async () => {
+  // 1. 普通命令正常入队与领取
+  const tid = await taskService.createTask({ batchId: 'b1', nodeId: 'node-agent-1', type: 'exec', payload: { command: 'echo hello' } })
+  assert.ok(tid > 0, '默认策略下 Agent 普通命令必须能入队')
+  const t = await taskService.takePendingTask('node-agent-1')
+  assert.ok(t && t.id === tid, '必须能领取到刚入队的任务')
+
+  // 2. 未标记守卫确认的 rm -rf 必须在模型层被拒绝入队（纵深防御）
+  await assert.rejects(
+    taskService.createTask({ batchId: 'b1', nodeId: 'node-agent-1', type: 'exec', payload: { command: 'rm -rf /' } }),
+    /高危拦截/
+  )
+
+  // 3. 标记 guard_verified（即控制器已通过 command_guard 二次确认）的命令可入队
+  const tid2 = await taskService.createTask({ batchId: 'b1', nodeId: 'node-agent-1', type: 'exec', payload: { command: 'rm -rf /tmp/confirmed-target', guard_verified: true } })
+  assert.ok(tid2 > 0)
+  await taskService.completeTask(tid2, 'cancelled', '', 'test cleanup')
+
+  // 4. 显式设置 security_policy.agent_readonly = true 时恢复只读
+  await require('../config').patch({ security_policy: { agent_readonly: true } })
+  const tid0 = await taskService.createTask({ batchId: 'b1', nodeId: 'node-agent-1', type: 'exec', payload: { command: 'echo readonly-test' } })
+  assert.equal(tid0, 0)
+  assert.equal(await taskService.takePendingTask('node-agent-1'), null)
+  await require('../config').patch({ security_policy: { agent_readonly: false } })
 })
 
 test('MCP 只开放只读白名单，写操作工具被拒绝', async () => {

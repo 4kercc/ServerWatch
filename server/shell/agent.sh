@@ -1,11 +1,11 @@
 #!/bin/bash
-# ServerWatch 只读监控探针（第一阶段安全基线版）
-# 特性：仅采集性能指标并上报；不解释执行任何服务端返回内容；不自更新；不访问外网地理服务；默认不提权。
+# ServerWatch 监控探针（HTTPS 专用 CA + 受控任务通道版）
+# 特性：采集性能指标并通过 HTTPS 专用 CA 上报；心跳下发的任务在隔离子 shell 中执行（关闭 flock fd），不回显凭据；不运行自更新脚本。
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 export LC_ALL=C
 AGENT_VERSION=4
-AGENT_MODE="readonly"
+AGENT_MODE="task"
 
 # 配置目录可由环境变量指定（测试或自定义部署），默认依次查找安全目录
 SW_DIR=""
@@ -16,44 +16,52 @@ if [ -z "$SW_DIR" ]; then
   SW_DIR="$HOME/.serverwatch"
 fi
 
+export SW_DIR
 TOKEN_FILE="$SW_DIR/token.log"
 CA_FILE="$SW_DIR/serverwatch-ca.pem"
 CA_FP_FILE="$SW_DIR/ca.sha256"
 ENDPOINT_FILE="$SW_DIR/endpoint"
 
 if [ ! -r "$TOKEN_FILE" ]; then
-  echo "ServerWatch readonly agent: 未找到探针凭据 ($TOKEN_FILE)，请先执行受控安装。" >&2
+  echo "ServerWatch agent: 未找到探针凭据 ($TOKEN_FILE)，请先执行安装脚本。" >&2
   exit 1
 fi
 token=$(cat "$TOKEN_FILE" | tr -d '\r\n[:space:]')
 if ! echo "$token" | grep -qE '^[A-Za-z0-9_-]{6,64}$'; then
-  echo "ServerWatch readonly agent: 凭据格式非法，已拒绝上报。" >&2
+  echo "ServerWatch agent: 凭据格式非法，已拒绝上报。" >&2
   exit 1
 fi
 
 # 严格 TLS：必须具备独立 CA 证书文件；CA 文件完整性校验
 if [ ! -r "$CA_FILE" ]; then
-  echo "ServerWatch readonly agent: 缺少主控专用 CA 证书 ($CA_FILE)，拒绝连接。" >&2
+  echo "ServerWatch agent: 缺少主控专用 CA 证书 ($CA_FILE)，拒绝连接。" >&2
   exit 1
 fi
 if [ -r "$CA_FP_FILE" ]; then
   expected_fp=$(awk '{print $1}' "$CA_FP_FILE" 2>/dev/null | tr 'A-Z' 'a-z')
   actual_fp=$(sha256sum "$CA_FILE" 2>/dev/null | awk '{print $1}' | tr 'A-Z' 'a-z')
   if [ -z "$expected_fp" ] || [ "$actual_fp" != "$expected_fp" ]; then
-    echo "ServerWatch readonly agent: CA 证书指纹不匹配，已拒绝连接。" >&2
+    echo "ServerWatch agent: CA 证书指纹不匹配，已拒绝连接。" >&2
     exit 1
   fi
 fi
 
 if [ ! -r "$ENDPOINT_FILE" ]; then
-  echo "ServerWatch readonly agent: 缺少主控地址配置 ($ENDPOINT_FILE)。" >&2
+  echo "ServerWatch agent: 缺少主控地址配置 ($ENDPOINT_FILE)。" >&2
   exit 1
 fi
 update_url=$(head -n 1 "$ENDPOINT_FILE" | tr -d '\r\n')
 case "$update_url" in
   https://*) ;;
-  *) echo "ServerWatch readonly agent: 仅允许 https:// 主控地址，已拒绝。" >&2; exit 1 ;;
+  *) echo "ServerWatch agent: 仅允许 https:// 主控地址，已拒绝。" >&2; exit 1 ;;
 esac
+
+# sudo 任务模式（可选）：存在 sudo.mode 且非空时使用 sudo -n 执行下发任务
+SW_SUDO=""
+if [ -s "$SW_DIR/sudo.mode" ] && command -v sudo >/dev/null 2>&1; then
+  SW_SUDO="sudo -n"
+fi
+export SW_SUDO
 
 # 单实例锁（后台任务不继承 fd）
 exec 9>"$SW_DIR/agent.lock" || exit 1
@@ -62,16 +70,6 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 li () { echo "$1" | base64 | tr -d '\n'; }
-
-# 工具函数：限制子命令执行时间，防止慢命令阻塞心跳
-run_bounded() {
-  local sec="$1"; shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "$sec" "$@" 2>/dev/null
-  else
-    "$@" 2>/dev/null
-  fi
-}
 
 payload() {
   uptime_s=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
@@ -137,20 +135,36 @@ payload() {
 }
 
 data_payload="$(payload)"
+sudoflag=0
+[ -n "$SW_SUDO" ] && sudoflag=1
 
-# 仅允许 HTTPS 且强制使用专用 CA 验证对端；绝不记录响应正文到日志
+# 仅允许 HTTPS 且强制使用专用 CA 验证对端；捕获任务脚本响应但绝不写入日志
+resp=""
+code="000"
 if command -v curl >/dev/null 2>&1; then
-  code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 10 --cacert "$CA_FILE" --tlsv1.2 \
-    --data-urlencode "token=${token}" --data-urlencode "data=${data_payload}" "$update_url" 2>/dev/null || echo "000")
+  resp=$(curl -s --connect-timeout 3 --max-time 10 --cacert "$CA_FILE" --tlsv1.2 \
+    --data-urlencode "token=${token}" --data-urlencode "data=${data_payload}" \
+    --data-urlencode "ver=${AGENT_VERSION}" --data-urlencode "sudo=${sudoflag}" "$update_url" 2>/dev/null)
+  [ -n "$resp" ] && code=200
 elif command -v wget >/dev/null 2>&1; then
-  if wget -q -T 10 -t 1 --ca-certificate="$CA_FILE" --https-only --post-data="token=${token}&data=${data_payload}" -O /dev/null "$update_url" 2>/dev/null; then
-    code=200
-  else
-    code=000
-  fi
-else
-  code=000
+  resp=$(wget -qO- -T 10 -t 1 --ca-certificate="$CA_FILE" --https-only \
+    --post-data="token=${token}&data=${data_payload}&ver=${AGENT_VERSION}&sudo=${sudoflag}" "$update_url" 2>/dev/null)
+  [ -n "$resp" ] && code=200
 fi
 
-echo "readonly $(date +%s) status=${code}" > "$SW_DIR/agent.log.tmp" 2>/dev/null && mv -f "$SW_DIR/agent.log.tmp" "$SW_DIR/agent.log" 2>/dev/null
+# 服务端任务通道：响应以 #SERVERWATCH-TASK 开头时，在关闭 flock fd 的隔离子 shell 中执行
+# 子 shell 隔离防止任务中的 exit 杀掉探针；9>&- 8>&- 7>&- 防止后台子进程继承文件锁导致后续心跳全部跳过
+case "$resp" in
+  "#SERVERWATCH-TASK"*)
+    (
+      SW_TASK_FILE="$SW_DIR/.task-run.$$"
+      printf '%s\n' "$resp" > "$SW_TASK_FILE"
+      chmod 700 "$SW_TASK_FILE" 2>/dev/null
+      bash "$SW_TASK_FILE" </dev/null >/dev/null 2>&1
+      rm -f "$SW_TASK_FILE"
+    ) 9>&- 8>&- 7>&- || true
+    ;;
+esac
+
+echo "agent $(date +%s) status=${code}" > "$SW_DIR/agent.log.tmp" 2>/dev/null && mv -f "$SW_DIR/agent.log.tmp" "$SW_DIR/agent.log" 2>/dev/null
 exit 0

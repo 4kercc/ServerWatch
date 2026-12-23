@@ -97,7 +97,7 @@ export default function Orchestration() {
   const [preview, setPreview] = useState(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [targetIps, setTargetIps] = useState('')
-  const [runOpts, setRunOpts] = useState({ mode: 'parallel', concurrency: 8, transport: 'ssh', become: 'auto' })
+  const [runOpts, setRunOpts] = useState({ mode: 'parallel', concurrency: 8, transport: 'auto', become: 'auto' })
 
   const [runDetail, setRunDetail] = useState(null)
   const [runModalOpen, setRunModalOpen] = useState(false)
@@ -813,7 +813,9 @@ export default function Orchestration() {
           <div className="space-y-1">
             <label className="text-[11px] text-muted-foreground">连接通道</label>
             <select value={runOpts.transport} onChange={(e) => setRunOpts({ ...runOpts, transport: e.target.value })} className="w-full px-2.5 py-1.5 text-xs bg-background border border-border rounded text-foreground">
-              <option value="ssh">仅 SSH（Agent 已只读）</option>
+              <option value="auto">自动（优先 SSH，无 SSH 走探针）</option>
+              <option value="agent">仅探针（Agent 下发）</option>
+              <option value="ssh">仅 SSH</option>
             </select>
           </div>
           <div className="space-y-1">

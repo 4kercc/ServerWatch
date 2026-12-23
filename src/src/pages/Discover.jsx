@@ -66,6 +66,117 @@ export default function Discover() {
   const pollRef = useRef(null)
   const { copiedKey, copy } = useCopy()
 
+  // ============ 探针一键升级 / 无痕迁移 ============
+  const [migStatus, setMigStatus] = useState(null)
+  const [nodeList, setNodeList] = useState([])
+  const [migSelected, setMigSelected] = useState({})
+  const [migSearch, setMigSearch] = useState('')
+  const [migBusy, setMigBusy] = useState(false)
+  const [migMsg, setMigMsg] = useState('')
+  const [migErr, setMigErr] = useState('')
+  const [migResults, setMigResults] = useState(null)
+  const [migForm, setMigForm] = useState({
+    endpoint: '', agent_user: 'monitor', sudo: true, minutes: 15,
+    legacy_discover_keys: '', legacy_http_port: '',
+    ssh_user: 'root', ssh_port: 22, ssh_password: '', force_shared_ssh: false
+  })
+  const migInitializedRef = useRef(false)
+
+  const fetchMigStatus = async () => {
+    try {
+      const res = await http.get('/api/agent-migrate')
+      if (res && res.status === 0) {
+        setMigStatus(res.data)
+        if (!migInitializedRef.current && res.data.endpoint) {
+          migInitializedRef.current = true
+          setMigForm((f) => ({ ...f, endpoint: res.data.endpoint, agent_user: res.data.agent_user || 'monitor', sudo: res.data.sudo_mode !== false }))
+        }
+      }
+    } catch (e) {}
+  }
+
+  const fetchNodeList = async () => {
+    try {
+      const res = await http.get('/api/nodes')
+      if (res && res.data && Array.isArray(res.data)) setNodeList(res.data)
+    } catch (e) {}
+  }
+
+  useEffect(() => {
+    fetchMigStatus()
+    fetchNodeList()
+    const t = setInterval(fetchMigStatus, 5000)
+    return () => clearInterval(t)
+  }, [])
+
+  const migSelectedIds = Object.keys(migSelected).filter((k) => migSelected[k])
+  const toggleMigNode = (key) => setMigSelected((prev) => ({ ...prev, [key]: !prev[key] }))
+  const filteredMigNodes = nodeList.filter((n) => {
+    if (!migSearch.trim()) return true
+    const kw = migSearch.trim().toLowerCase()
+    return String(n.ip || '').includes(kw) || String(n.label || '').toLowerCase().includes(kw)
+  })
+
+  const migWindowPayload = () => ({
+    endpoint: migForm.endpoint || undefined,
+    agent_user: migForm.agent_user,
+    sudo: migForm.sudo,
+    minutes: parseInt(migForm.minutes, 10) || 15,
+    legacy_discover_keys: migForm.legacy_discover_keys,
+    legacy_http_port: parseInt(migForm.legacy_http_port, 10) || undefined
+  })
+
+  const handleOpenWindow = async () => {
+    setMigBusy(true); setMigErr(''); setMigMsg('')
+    try {
+      const res = await http.post('/api/agent-migrate/window/open', migWindowPayload())
+      if (res && res.status === 0) { setMigStatus(res.data); setMigMsg('迁移窗口已开启，旧探针回连将自动下发迁移脚本（带 CA 指纹与 SHA256 自校验）') }
+      else setMigErr(res?.message || '开启失败')
+    } catch (e) { setMigErr(e.response?.data?.message || e.message || '开启失败') } finally { setMigBusy(false) }
+  }
+
+  const handleCloseWindow = async () => {
+    setMigBusy(true)
+    try {
+      await http.post('/api/agent-migrate/window/close', {})
+      await fetchMigStatus()
+      setMigMsg('迁移窗口已关闭')
+    } catch (e) { setMigErr(e.response?.data?.message || e.message) } finally { setMigBusy(false) }
+  }
+
+  const handleSshUpgrade = async () => {
+    if (!migSelectedIds.length) { setMigErr('请先勾选要升级的服务器'); return }
+    if (!window.confirm(`确定通过 SSH 向选中的 ${migSelectedIds.length} 台服务器推送并安装新版探针吗？\n将自动携带 CA 证书、HTTPS 接入地址和节点专属 Token。`)) return
+    setMigBusy(true); setMigErr(''); setMigMsg(''); setMigResults(null)
+    try {
+      const res = await http.post('/api/agent-migrate/ssh-upgrade', {
+        ids: migSelectedIds,
+        endpoint: migForm.endpoint || undefined,
+        agent_user: migForm.agent_user,
+        sudo: migForm.sudo,
+        ssh_user: migForm.ssh_user,
+        ssh_port: parseInt(migForm.ssh_port, 10) || 22,
+        ssh_password: migForm.ssh_password,
+        force_shared_ssh: migForm.force_shared_ssh
+      }, { timeout: 300000 })
+      if (res && res.status === 0) {
+        setMigMsg(res.message || '升级完成')
+        setMigResults(res.data.results || [])
+        fetchNodeList()
+      } else setMigErr(res?.message || '升级失败')
+    } catch (e) { setMigErr(e.response?.data?.message || e.message || '升级请求失败') } finally { setMigBusy(false) }
+  }
+
+  const handlePullQueue = async () => {
+    if (!migSelectedIds.length) { setMigErr('请先勾选要迁移的服务器'); return }
+    setMigBusy(true); setMigErr(''); setMigMsg('')
+    try {
+      const res = await http.post('/api/agent-migrate/pull-queue', Object.assign({}, migWindowPayload(), { ids: migSelectedIds }))
+      if (res && res.status === 0) { setMigMsg(res.message || '已加入心跳迁移队列'); fetchMigStatus() }
+      else setMigErr(res?.message || '操作失败')
+    } catch (e) { setMigErr(e.response?.data?.message || e.message || '操作失败') } finally { setMigBusy(false) }
+  }
+
   // 第一阶段只读安全模式：统一使用离线 CA 信任包，不再生成管道命令或 sudo 配置引导
   const installCommand = '请下载「只读探针与 CA 信任包」，分发到目标机执行包内 install.sh'
 
@@ -297,7 +408,7 @@ export default function Discover() {
 
         {/* 批量安装命令 */}
         <div className="space-y-1.5">
-          <label className="text-xs font-semibold text-foreground">只读探针与主控 CA 信任包（第一阶段内网安全安装方式）</label>
+          <label className="text-xs font-semibold text-foreground">新版监控探针与主控 CA 信任包（支持命令下发与高危拦截）</label>
 
           <button
             onClick={async () => {
@@ -305,7 +416,7 @@ export default function Discover() {
             }}
             className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition"
           >
-            下载只读探针与主控 CA 信任包（不含节点令牌）
+            下载新版探针与主控 CA 信任包（不含节点令牌）
           </button>
           <div className="flex items-start gap-1.5 pt-1">
             <Terminal className="h-3.5 w-3.5 text-muted-foreground mt-0.5 flex-shrink-0" />
@@ -323,6 +434,136 @@ export default function Discover() {
             </p>
           </div>
         </div>
+      </div>
+
+      {/* 探针一键升级 / 无痕迁移 */}
+      <div className="bg-card border border-border rounded-xl p-6 space-y-5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-emerald-500" />
+            <span className="text-sm font-semibold text-foreground">探针一键升级 / 旧探针无痕迁移</span>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span className={`px-2 py-0.5 rounded font-medium ${migStatus?.active ? 'bg-emerald-500/10 text-emerald-500' : 'bg-muted text-muted-foreground'}`}>
+              {migStatus?.active ? `迁移窗口开启中（剩余 ${Math.max(0, Math.ceil((migStatus.expires_at - Date.now()) / 1000))}s）` : '迁移窗口未开启'}
+            </span>
+          </div>
+        </div>
+
+        <p className="text-xs text-muted-foreground leading-relaxed">
+          两条路径任选：
+          <b>① SSH 一键推送升级</b>：自动从主控把 CA 证书、CA 指纹、最新 HTTPS 接入地址、节点专属 Token 和新版探针脚本推到目标机安装（适合旧探针连不上新 HTTPS 端口的场景）；
+          <b>② 心跳自动迁移</b>：开启迁移窗口后，把目标加入队列（或兼容旧嗅探密钥/旧 HTTP 端口），旧探针下次回连即收到内嵌 CA 证书+指纹自校验的迁移脚本，自动换成新版 HTTPS 探针。
+        </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs text-muted-foreground mb-1">主控 HTTPS 接入地址（写入探针）</label>
+            <input value={migForm.endpoint} onChange={(e) => setMigForm({ ...migForm, endpoint: e.target.value })} placeholder="https://主控IP:51221" className="w-full px-3 py-2 text-xs rounded-lg border border-border bg-background font-mono" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted-foreground mb-1">探针运行用户</label>
+            <select value={migForm.agent_user} onChange={(e) => setMigForm({ ...migForm, agent_user: e.target.value })} className="w-full px-3 py-2 text-xs rounded-lg border border-border bg-background">
+              <option value="monitor">monitor（低权限专用账户）</option>
+              <option value="root">root（直接 root 运行）</option>
+            </select>
+          </div>
+          <div className="flex items-end gap-3 pb-1">
+            <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+              <input type="checkbox" checked={migForm.sudo} onChange={(e) => setMigForm({ ...migForm, sudo: e.target.checked })} />
+              开启 sudo 任务模式（可执行 root 安装）
+            </label>
+          </div>
+        </div>
+
+        <details className="text-xs border border-border rounded-lg p-3 bg-muted/20 space-y-3">
+          <summary className="cursor-pointer font-medium text-foreground">高级：旧嗅探密钥兼容 / 旧 HTTP 回连兼容 / 统一 SSH 密码</summary>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
+            <div>
+              <label className="block text-muted-foreground mb-1">窗口内兼容的旧嗅探密钥（空格分隔）</label>
+              <input value={migForm.legacy_discover_keys} onChange={(e) => setMigForm({ ...migForm, legacy_discover_keys: e.target.value })} placeholder="旧 discover_key，仅窗口内有效" className="w-full px-2.5 py-1.5 rounded border border-border bg-background font-mono" />
+            </div>
+            <div>
+              <label className="block text-muted-foreground mb-1">旧 HTTP 监听端口（如原 51221 同端口不可用时另开）</label>
+              <input value={migForm.legacy_http_port} onChange={(e) => setMigForm({ ...migForm, legacy_http_port: e.target.value })} placeholder="留空不开启，如 51222" className="w-full px-2.5 py-1.5 rounded border border-border bg-background font-mono" />
+            </div>
+            <div>
+              <label className="block text-muted-foreground mb-1">迁移窗口时长（分钟，1-60）</label>
+              <input type="number" min="1" max="60" value={migForm.minutes} onChange={(e) => setMigForm({ ...migForm, minutes: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-border bg-background" />
+            </div>
+            <div>
+              <label className="block text-muted-foreground mb-1">SSH 用户</label>
+              <input value={migForm.ssh_user} onChange={(e) => setMigForm({ ...migForm, ssh_user: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-border bg-background" />
+            </div>
+            <div>
+              <label className="block text-muted-foreground mb-1">SSH 端口</label>
+              <input type="number" value={migForm.ssh_port} onChange={(e) => setMigForm({ ...migForm, ssh_port: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-border bg-background" />
+            </div>
+            <div>
+              <label className="block text-muted-foreground mb-1">统一 SSH 密码（无凭据节点自动使用）</label>
+              <input type="password" value={migForm.ssh_password} onChange={(e) => setMigForm({ ...migForm, ssh_password: e.target.value })} placeholder="留空则仅用节点已保存凭据" className="w-full px-2.5 py-1.5 rounded border border-border bg-background" />
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-muted-foreground">
+            <input type="checkbox" checked={migForm.force_shared_ssh} onChange={(e) => setMigForm({ ...migForm, force_shared_ssh: e.target.checked })} />
+            强制对所有选中机器使用上面填写的 SSH 用户/端口/密码（覆盖节点库中已有凭据）
+          </label>
+        </details>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input value={migSearch} onChange={(e) => setMigSearch(e.target.value)} placeholder="按 IP 或名称过滤服务器..." className="flex-1 min-w-[200px] px-3 py-2 text-xs rounded-lg border border-border bg-background" />
+          <button onClick={() => { const all = {}; filteredMigNodes.forEach((n) => { all[n.index_id || n.id] = true }); setMigSelected(all) }} className="px-3 py-2 text-xs rounded-lg border border-border hover:bg-muted">全选当前</button>
+          <button onClick={() => setMigSelected({})} className="px-3 py-2 text-xs rounded-lg border border-border hover:bg-muted">清空选择</button>
+          <span className="text-xs text-muted-foreground">已选 {migSelectedIds.length} 台</span>
+        </div>
+
+        <div className="max-h-56 overflow-y-auto border border-border rounded-lg divide-y divide-border/40">
+          {filteredMigNodes.length === 0 && <div className="p-4 text-xs text-muted-foreground text-center">服务器清单为空（可先在「服务器列表 → 快速添加」导入 IP）</div>}
+          {filteredMigNodes.map((n) => {
+            const k = n.index_id || n.id
+            const ver = parseInt((n.snapshot || {}).agent_version, 10) || 0
+            return (
+              <label key={k} className="flex items-center gap-3 px-3 py-2 text-xs hover:bg-muted/30 cursor-pointer">
+                <input type="checkbox" checked={Boolean(migSelected[k])} onChange={() => toggleMigNode(k)} />
+                <span className="font-mono w-36 text-foreground">{n.ip || '-'}</span>
+                <span className="truncate flex-1 text-muted-foreground">{n.label || '-'}</span>
+                <span className={n.online ? 'text-emerald-500' : 'text-muted-foreground'}>{n.online ? '在线' : '离线'}</span>
+                <span className="text-muted-foreground">{n.ssh_ready ? 'SSH✓' : '无SSH凭据'}</span>
+                <span className="text-muted-foreground">{ver ? 'Agent v' + ver : (n.installed ? '旧探针' : '未装')}</span>
+              </label>
+            )
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button disabled={migBusy} onClick={handleSshUpgrade} className="px-4 py-2 text-xs rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50">
+            {migBusy ? '执行中...' : 'SSH 一键推送升级选中机器'}
+          </button>
+          <button disabled={migBusy} onClick={handlePullQueue} className="px-4 py-2 text-xs rounded-lg bg-primary text-primary-foreground font-semibold hover:bg-primary/90 disabled:opacity-50">
+            心跳自动迁移选中机器（无需 SSH）
+          </button>
+          <button disabled={migBusy} onClick={handleOpenWindow} className="px-3 py-2 text-xs rounded-lg border border-border hover:bg-muted">
+            开启回连迁移窗口
+          </button>
+          <button disabled={migBusy} onClick={handleCloseWindow} className="px-3 py-2 text-xs rounded-lg border border-border hover:bg-muted">
+            关闭窗口
+          </button>
+        </div>
+
+        {migMsg && <div className="text-xs text-emerald-500 bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-3">{migMsg}</div>}
+        {migErr && <div className="text-xs text-red-500 bg-red-500/10 border border-red-500/20 rounded-lg p-3">{migErr}</div>}
+
+        {migResults && (
+          <div className="max-h-56 overflow-y-auto border border-border rounded-lg divide-y divide-border/40 text-xs">
+            {migResults.map((r, i) => (
+              <div key={i} className="px-3 py-2 flex items-start gap-3">
+                <span className={r.status === 'success' ? 'text-emerald-500 font-semibold' : 'text-red-500 font-semibold'}>{r.status === 'success' ? '成功' : '失败'}</span>
+                <span className="font-mono w-36">{r.ip}</span>
+                <span className="flex-1 text-muted-foreground whitespace-pre-wrap break-all">{r.status === 'success' ? (r.output || '安装完成') : (r.error || '')}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* 已发现服务器列表 */}

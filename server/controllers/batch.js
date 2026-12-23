@@ -166,9 +166,51 @@ function failedResult(error) {
 
 // 创建探针任务并等待其执行完成 (轮询内存数据库，SSE 侧逐台实时回传)
 function createAgentTaskHandle(node, taskSpec, timeoutSec, batchId, waitCapSec) {
+  let cancelled = false
+  let taskId = 0
+
+  const promise = (async () => {
+    taskId = await taskService.createTask({
+      batchId,
+      nodeId: node.id,
+      type: taskSpec.type,
+      payload: taskSpec.payload
+    })
+    if (!taskId) return failedResult('任务入队失败')
+
+    const waitMs = (waitCapSec > 0 ? waitCapSec : 3600) * 1000 + 120 * 1000
+    const deadline = Date.now() + waitMs
+
+    while (!cancelled && Date.now() < deadline) {
+      await sleep(TASK_POLL_INTERVAL)
+      const task = await taskService.getTask(taskId)
+      if (!task) break
+      if (['success', 'error', 'timeout', 'cancelled'].includes(task.status)) {
+        return {
+          status: task.status,
+          output: task.output,
+          error: task.error,
+          duration_ms: Math.max(0, (task.finished_at || Date.now()) - (task.started_at || task.created_at))
+        }
+      }
+    }
+
+    if (cancelled) {
+      await taskService.completeTask(taskId, 'cancelled', '', '任务已被手动中断')
+      return { status: 'cancelled', output: '', error: '任务已被手动中断', duration_ms: 0 }
+    }
+
+    const msg = '等待探针执行超时（探针可能离线或任务积压）'
+    await taskService.completeTask(taskId, 'timeout', '', msg)
+    return { status: 'timeout', output: '', error: msg, duration_ms: 0 }
+  })()
+
   return {
-    promise: Promise.resolve({ status: 'error', output: '', error: 'Agent 只读模式禁止下发任务', duration_ms: 0 }),
-    cancel: () => {}
+    promise,
+    cancel: (reason) => {
+      cancelled = true
+      if (taskId) taskService.completeTask(taskId, 'cancelled', '', reason || '任务已被手动中断')
+    }
   }
 }
 
@@ -445,7 +487,7 @@ function makeExecFactory(command, timeoutSec, transport, batchId) {
         transport: 'agent',
         handle: createAgentTaskHandle(node, {
           type: 'exec',
-          payload: { command, timeout: timeoutSec }
+          payload: { command, timeout: timeoutSec, guard_verified: true }
         }, timeoutSec, batchId, timeoutSec)
       }
     }
@@ -521,7 +563,8 @@ function makeUploadFactory(req, transport, batchId) {
             size: req.size,
             fileToken: req.fileToken,
             command: effectiveCommand,
-            commandTimeout: req.commandTimeout
+            commandTimeout: req.commandTimeout,
+            guard_verified: true
           }
         }, req.timeout, batchId, req.timeout > 0 ? Math.max(req.timeout * 2, 600) : 7200)
       }

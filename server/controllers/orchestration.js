@@ -623,7 +623,7 @@ async function executeStepsOnSession(ctxInfo, steps, taskVars, taskName, runNode
           else if (r.status !== 'success') stepRes = { status: 'error', error: r.error || '执行失败' }
           else stepRes = { status: 'success' }
         } else {
-          const r = await runAgentTask(job.origin, node, 'exec', { command: script, timeout: step.timeout }, step.timeout, signal)
+          const r = await runAgentTask(job.origin, node, 'exec', { command: script, timeout: step.timeout, guard_verified: true }, step.timeout, signal)
           resultItem.output = shortOutput(r.output)
           if (r.status !== 'success') stepRes = { status: r.status === 'cancelled' ? 'cancelled' : (r.status === 'timeout' ? 'timeout' : 'error'), error: r.error || '执行失败' }
           else stepRes = { status: 'success' }
@@ -667,10 +667,17 @@ async function runTaskStepsWithSession(ctxInfo, tasksToRun, runNode) {
   const sshCreds = Boolean(node.ssh_password || node.ssh_key)
   const agentCap = getAgentCapability(node)
 
-  // 第一阶段只读策略：编排仅允许显式配置的 SSH 凭据通道，Agent 仅用于监控
-  if (transportMode === 'agent') return { status: 'error', error: 'Agent 为只读监控模式，编排不支持通过探针执行命令或下发文件' }
-  if (!sshCreds) return { status: 'error', error: '该节点未配置 SSH 凭据（Agent 只读模式不自动回退）' }
-  const transport = 'ssh'
+  let transport = 'ssh'
+  if (transportMode === 'ssh') {
+    if (!sshCreds) return { status: 'error', error: '该节点未配置 SSH 凭据（当前为仅 SSH 模式）' }
+    transport = 'ssh'
+  } else if (transportMode === 'agent') {
+    if (!agentCap.hasAgent) return { status: 'error', error: '该节点探针版本过低或未安装（不支持任务通道）' }
+    transport = 'agent'
+  } else {
+    transport = sshCreds ? 'ssh' : (agentCap.hasAgent ? 'agent' : 'none')
+    if (transport === 'none') return { status: 'error', error: '既无 SSH 凭据也无新版探针任务通道' }
+  }
   runNode.transport = transport
   runNode.status = 'running'
 
@@ -1192,11 +1199,10 @@ module.exports = {
 
     const opts = body.options || {}
     const mode = opts.mode === 'serial' ? 'serial' : 'parallel'
-    // Agent 只读模式：忽略 agent 通道参数，强制走 SSH
     const options = {
       mode,
       concurrency: Math.max(1, Math.min(64, parseInt(opts.concurrency, 10) || 8)),
-      transport: 'ssh',
+      transport: ['auto', 'ssh', 'agent'].includes(opts.transport) ? opts.transport : 'auto',
       become: ['auto', 'always', 'never'].includes(opts.become) ? opts.become : 'auto'
     }
 
@@ -1213,19 +1219,24 @@ module.exports = {
       const a = assignmentByIp.get(srv.ip)
       if (!a || !a.task_ids.length) continue
       const tasksForIp = playbook.tasks.filter((t) => a.task_ids.includes(t.id))
+      const ver = parseInt((srv.snapshot || {}).agent_version, 10) || 0
+      const agentOk = Boolean(srv.installed) && ver >= 2
+      const allowAgent = options.transport === 'agent' || options.transport === 'auto'
       if (!srv.ssh_password && !srv.ssh_key) {
-        ctx.status = 400
-        ctx.body = {
-          status: 400,
-          message: '服务器 ' + srv.ip + ' 未配置 SSH 凭据。第一阶段 Agent 为只读监控模式，远程安装与命令仅允许通过明确配置的 SSH 通道执行'
+        if (!allowAgent || !agentOk) {
+          ctx.status = 400
+          ctx.body = {
+            status: 400,
+            message: '服务器 ' + srv.ip + (options.transport === 'agent' ? ' 不支持探针任务通道（需新版探针 v2+）' : ' 未配置 SSH 凭据且探针不可用；可先通过「探针一键升级」升级探针')
+          }
+          return
         }
-        return
       }
       for (const t of tasksForIp) {
         const renderedVars = Object.assign({}, playbook.vars || {}, t.vars || {})
         for (const step of t.steps) {
           if (step.type === 'run') {
-            execManifest.push({ ip: srv.ip, kind: 'run', text: String(renderTemplate(step.cmd, renderedVars)), become: options.become })
+            execManifest.push({ ip: srv.ip, kind: 'run', text: String(renderTemplate(step.cmd, renderedVars)), become: options.become, channel: (!srv.ssh_password && !srv.ssh_key || options.transport === 'agent') ? 'agent' : 'ssh' })
           } else if (step.type === 'copy') {
             const rawSrc = String(renderTemplate(step.src, renderedVars))
             const pkg = await orchModel.findPackageByName(path.basename(rawSrc.trim()))

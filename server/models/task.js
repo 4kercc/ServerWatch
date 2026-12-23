@@ -32,19 +32,24 @@ function parseRow(row) {
 }
 
 function agentRemoteExecAllowed() {
-  // 第一阶段只读安全策略：Agent 远程执行任务默认永久关闭（不通过配置文件开启）
-  return false
+  // Agent 任务通道默认开放（与 SSH 等价），由 security_policy.agent_readonly 控制；所有命令入口统一过高危拦截
+  try {
+    const cfg = require('../config').data() || {}
+    return !(cfg.security_policy && cfg.security_policy.agent_readonly === true)
+  } catch (e) {
+    return true
+  }
 }
 
 module.exports = {
   agentRemoteExecAllowed,
 
-  // 服务启动监听前执行：隔离全部未完成的 Agent 任务（只删临时任务文件，绝不删除 packages/ 包库原件）
+  // 服务启动监听前执行：清理上次进程退出前未完成的历史任务（只删临时任务文件，绝不删除 packages/ 包库原件）
   async quarantine() {
     await sqlite.init()
     const now = Date.now()
     sqlite.execute(
-      "UPDATE node_tasks SET status = 'cancelled', error = '安全策略升级：只读模式下历史未执行任务已隔离，不再下发', finished_at = ? WHERE status IN ('pending', 'running')",
+      "UPDATE node_tasks SET status = 'cancelled', error = '主控重启，启动前未完成的历史任务已清理（请重新下发）', finished_at = ? WHERE status IN ('pending', 'running')",
       [now]
     )
     // 仅清理临时 task_files 目录下的文件，包库文件保留
@@ -59,6 +64,17 @@ module.exports = {
   },
   async createTask({ batchId, nodeId, type, payload }) {
     if (!agentRemoteExecAllowed()) return 0
+    // 纵深防御：命令未经过控制器高危守卫确认标记时，入库前再做一次规则扫描，命中即拒绝入队
+    if (type === 'exec' || type === 'upload') {
+      const cmd = payload && payload.command ? String(payload.command) : ''
+      if (cmd && !(payload && payload.guard_verified === true)) {
+        const commandGuard = require('../utils/command_guard')
+        const check = commandGuard.inspectCommand(cmd)
+        if (check.blocked) {
+          throw new Error('Agent 命令命中高危拦截规则，未通过二次确认，已拒绝入队: ' + (check.reasons || []).join(', '))
+        }
+      }
+    }
     await sqlite.init()
     sqlite.execute(
       'INSERT INTO node_tasks (batch_id, node_id, type, payload, status, created_at) VALUES (?, ?, ?, ?, ?, ?)',
