@@ -201,6 +201,42 @@ async function init() {
     );
     CREATE INDEX IF NOT EXISTS idx_vuln_created ON vuln_reports(created_at DESC);
 
+    -- 任务编排：主控包库 + 多子任务编排模板 + 执行记录（按 IP 自动分派子任务）
+    CREATE TABLE IF NOT EXISTS orch_packages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT NOT NULL,
+      stored_name TEXT NOT NULL,
+      size INTEGER DEFAULT 0,
+      sha256 TEXT DEFAULT '',
+      created_at INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS orch_playbooks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      format TEXT DEFAULT 'yaml',
+      content TEXT DEFAULT '',
+      created_at INTEGER DEFAULT 0,
+      updated_at INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS orch_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      playbook_id INTEGER DEFAULT 0,
+      name TEXT DEFAULT '',
+      status TEXT DEFAULT 'running',
+      mode TEXT DEFAULT 'parallel',
+      total INTEGER DEFAULT 0,
+      success INTEGER DEFAULT 0,
+      failed INTEGER DEFAULT 0,
+      nodes_json TEXT DEFAULT '[]',
+      options_json TEXT DEFAULT '{}',
+      created_at INTEGER DEFAULT 0,
+      finished_at INTEGER DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_orch_runs_created ON orch_runs(created_at DESC);
+
     CREATE INDEX IF NOT EXISTS idx_node_history_node_time ON node_history(node_id, timestamp);
   `)
 

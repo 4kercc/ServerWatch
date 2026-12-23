@@ -292,4 +292,192 @@ function uploadToNode(node, options, timeoutSec = 30) {
   }
 }
 
+
+
 module.exports = { execOnNode, uploadToNode }
+
+/**
+ * 在已建立的 SSH client 上执行命令（供编排任务单连接复用）
+ */
+function execOnClient(client, command, timeoutSec = 0) {
+  let stream = null
+  let timer = null
+  let finished = false
+  let cancelFn = () => {}
+
+  const promise = new Promise((resolve) => {
+    const startedAt = Date.now()
+    let output = ''
+    let truncated = false
+
+    const finish = (status, error) => {
+      if (finished) return
+      finished = true
+      if (timer) { clearTimeout(timer); timer = null }
+      try { if (stream) stream.close() } catch (e) {}
+      resolve({ status, output: output.trim(), error: error || '', duration_ms: Date.now() - startedAt })
+    }
+
+    cancelFn = (reason) => finish('cancelled', reason || '任务已被手动中断')
+
+    const append = (chunk) => {
+      if (truncated) return
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+      if (output.length + text.length > MAX_OUTPUT_CHARS) {
+        output += text.slice(0, Math.max(0, MAX_OUTPUT_CHARS - output.length)) + '\n...[输出已截断]'
+        truncated = true
+      } else {
+        output += text
+      }
+    }
+
+    try {
+      client.exec(command, (err, s) => {
+        if (finished) return
+        if (err) return finish('error', '命令执行失败: ' + err.message)
+        stream = s
+        if (timeoutSec > 0) {
+          timer = setTimeout(() => finish('timeout', `命令执行超时 (${timeoutSec}s)`), timeoutSec * 1000)
+        }
+        s.on('data', append)
+        if (s.stderr) s.stderr.on('data', append)
+        s.on('error', (e) => finish('error', '命令流异常: ' + e.message))
+        s.on('close', (code, signal) => {
+          if (finished) return
+          if (code === 0 || code === null || code === undefined) finish('success', '')
+          else finish('error', `命令退出码 ${code}${signal ? ' (' + signal + ')' : ''}`)
+        })
+      })
+    } catch (e) {
+      finish('error', '命令执行异常: ' + e.message)
+    }
+  })
+
+  return { promise, cancel: (r) => cancelFn(r) }
+}
+
+/**
+ * 在已建立的 SSH client 上通过 SFTP 上传本地文件（供编排任务复用连接）
+ */
+function uploadOnClient(client, options, timeoutSec = 600) {
+  let sftp = null
+  let timer = null
+  let finished = false
+  let cancelFn = () => {}
+
+  const localPath = String(options.localPath || '')
+  const remoteDir = path.posix.normalize(String(options.remoteDir || '/tmp'))
+  const filename = path.posix.basename(String(options.filename || path.posix.basename(localPath)))
+  const mode = Number.isInteger(options.mode) ? options.mode : 0o644
+  let expectedSize = parseInt(options.size, 10) || 0
+
+  const promise = new Promise((resolve) => {
+    const startedAt = Date.now()
+    const finish = (status, output, error) => {
+      if (finished) return
+      finished = true
+      if (timer) { clearTimeout(timer); timer = null }
+      try { if (sftp) sftp.end() } catch (e) {}
+      resolve({ status, output: output || '', error: error || '', duration_ms: Date.now() - startedAt, bytes: expectedSize })
+    }
+    cancelFn = (reason) => finish('cancelled', '', reason || '任务已被手动中断')
+
+    try {
+      const st = fs.statSync(localPath)
+      expectedSize = st.size
+    } catch (e) {
+      return finish('error', '', '读取本地包文件失败: ' + e.message)
+    }
+
+    if (timeoutSec > 0) timer = setTimeout(() => finish('timeout', '', `文件传输超时 (${timeoutSec}s)`), timeoutSec * 1000)
+
+    try {
+      client.sftp((err, s) => {
+        if (finished) return
+        if (err) return finish('error', '', 'SFTP 初始化失败: ' + err.message)
+        sftp = s
+        ensureRemoteDir(sftp, remoteDir, (dirErr) => {
+          if (finished) return
+          if (dirErr) return finish('error', '', '创建远端目录失败: ' + dirErr.message)
+          const remotePath = path.posix.join(remoteDir, filename)
+          sftp.fastPut(localPath, remotePath, { mode, concurrency: 16, chunkSize: 32768 }, (putErr) => {
+            if (finished) return
+            if (putErr) return finish('error', '', '写入远端文件失败: ' + putErr.message)
+            sftp.chmod(remotePath, mode, () => {
+              if (finished) return
+              sftp.stat(remotePath, (statErr, stats) => {
+                if (finished) return
+                if (statErr || stats.size !== expectedSize) return finish('error', '', '远端文件大小校验失败')
+                finish('success', `已上传 ${expectedSize} 字节 → ${remotePath}`)
+              })
+            })
+          })
+        })
+      })
+    } catch (e) {
+      finish('error', '', 'SFTP 异常: ' + e.message)
+    }
+  })
+
+  return { promise, cancel: (r) => cancelFn(r) }
+}
+
+/**
+ * 单台机器长连接会话：整个编排（多步骤、多次上传+命令）复用一个 SSH 连接
+ */
+function createSshSession(node) {
+  const client = new Client()
+  let connected = false
+  let closed = false
+
+  const ready = new Promise((resolve) => {
+    let settled = false
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (!ok) connected = false
+      resolve(ok)
+    }
+
+    const timer = setTimeout(() => done(false), 15000)
+    client.once('ready', () => { connected = true; done(true) })
+    client.once('error', () => done(false))
+    client.once('close', () => { connected = false; done(false) })
+
+    try {
+      const conn = {
+        host: (node.ip || '').trim(),
+        port: node.ssh_port || 22,
+        username: node.ssh_user || 'root',
+        readyTimeout: 12000,
+        keepaliveInterval: 5000,
+        keepaliveCountMax: 2
+      }
+      if (!conn.host) return done(false)
+      if (node.ssh_password) conn.password = node.ssh_password
+      else conn.privateKey = node.ssh_key
+      client.connect(conn)
+    } catch (e) {
+      done(false)
+    }
+  })
+
+  return {
+    client,
+    get connected() { return connected && !closed },
+    ready,
+    exec(command, timeoutSec = 0) {
+      return execOnClient(client, command, timeoutSec)
+    },
+    upload(options, timeoutSec = 600) {
+      return uploadOnClient(client, options, timeoutSec)
+    },
+    close() {
+      closed = true
+      try { client.end() } catch (e) {}
+    }
+  }
+}
+
+module.exports = { execOnNode, uploadToNode, createSshSession, execOnClient, uploadOnClient }

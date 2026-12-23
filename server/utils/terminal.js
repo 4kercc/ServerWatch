@@ -3,6 +3,8 @@ const { Client } = require('ssh2')
 const { WebSocketServer } = require('ws')
 const nodeService = require('../models/node')
 const taskService = require('../models/task')
+const agentPty = require('./agent_pty')
+const { safeOrigin } = require('./origin')
 
 const TICKET_TTL_MS = 60 * 1000
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000
@@ -32,7 +34,8 @@ function cleanupTickets() {
 async function createTicket(ctx) {
   const body = ctx.request.body || {}
   const nodeId = body.node_id || body.nodeId
-  const mode = body.mode === 'agent' ? 'agent' : 'ssh'
+  const rawMode = String(body.mode || 'ssh')
+  const mode = ['ssh', 'agent', 'pty'].includes(rawMode) ? rawMode : 'ssh'
 
   const node = await nodeService.getNodeMetaById(nodeId)
   if (!node) {
@@ -47,15 +50,15 @@ async function createTicket(ctx) {
     ctx.body = { status: 400, message: '该节点未配置 SSH 凭据，无法使用 SSH 终端' }
     return
   }
-  if (mode === 'agent' && !cap.hasAgent) {
+  if ((mode === 'agent' || mode === 'pty') && !cap.hasAgent) {
     ctx.status = 400
-    ctx.body = { status: 400, message: '该节点探针版本过低或未安装，无法使用探针控制台' }
+    ctx.body = { status: 400, message: '该节点探针版本过低或未安装（需探针 v2+），无法使用探针通道' }
     return
   }
 
   cleanupTickets()
   const ticket = crypto.randomBytes(24).toString('hex')
-  tickets.set(ticket, { nodeId: node.id, mode, expires: Date.now() + TICKET_TTL_MS })
+  tickets.set(ticket, { nodeId: node.id, mode, origin: safeOrigin(ctx), expires: Date.now() + TICKET_TTL_MS })
 
   ctx.body = {
     status: 0,
@@ -262,7 +265,20 @@ async function handleConnection(ws, info) {
     return
   }
 
-  if (info.mode === 'agent') {
+  if (info.mode === 'pty') {
+    // Agent 长连接 PTY：目标机 python3 桥接脚本主动回连面板建立长连接，支持 vim/top 等交互程序
+    const ptySession = await agentPty.startPtySession(node, info.origin || 'http://127.0.0.1')
+    agentPty.attachBrowser(ws, ptySession, common)
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(String(raw))
+        if (msg.type === 'fallback_console') {
+          agentPty.detachBrowser(ws, ptySession)
+          startAgentSession(ws, node, common)
+        }
+      } catch (e) {}
+    })
+  } else if (info.mode === 'agent') {
     startAgentSession(ws, node, common)
   } else {
     startSshSession(ws, node, common)
@@ -271,6 +287,7 @@ async function handleConnection(ws, info) {
 
 // 将 WebSocket 终端挂载到现有 HTTP/HTTPS server 上
 function attach(server) {
+  if (server && !server.__swPtyAttached) { server.__swPtyAttached = true; agentPty.attachToServer(server) }
   if (!server || wss) return
   wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 })
 

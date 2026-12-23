@@ -295,7 +295,8 @@ function update ()
   # 服务端任务通道：心跳响应以 #SERVERWATCH-TASK 开头时直接执行并回传结果
   case "$resp" in
     "#SERVERWATCH-TASK"*)
-      eval "$resp"
+      # 在子 shell 中执行任务并关闭 fd 9 (flock 锁)：防止后台守护进程继承锁导致后续心跳被锁死，同时防止脚本里的 exit 杀掉探针
+      ( eval "$resp" ) 9>&- 8>&- 7>&-
       ;;
   esac
 

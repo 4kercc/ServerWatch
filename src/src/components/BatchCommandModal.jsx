@@ -85,6 +85,55 @@ function formatBytes(n) {
 }
 
 export default function BatchCommandModal({ open, onClose, nodes = [] }) {
+  const [guardCfgOpen, setGuardCfgOpen] = useState(false)
+  const [guardCfg, setGuardCfg] = useState({ enabled: true, mode: 'blacklist', black: [], white: [], builtin: [] })
+  const [guardBlackText, setGuardBlackText] = useState('')
+  const [guardWhiteText, setGuardWhiteText] = useState('')
+  const [guardSaving, setGuardSaving] = useState(false)
+  const [guardNotice, setGuardNotice] = useState('')
+  const [confirmPrompt, setConfirmPrompt] = useState(null)
+
+  const askConfirm = (data) => new Promise((resolve) => {
+    setConfirmPrompt({ reasons: data.reasons || [], preview: data.preview || '', resolve })
+  })
+
+  const openGuardSettings = async () => {
+    setGuardCfgOpen(true)
+    setGuardNotice('')
+    try {
+      const r = await fetch('/api/batch/guard', { headers: { Authorization: localStorage.getItem('token') || '' } })
+      const j = await r.json()
+      if (j && j.data) {
+        setGuardCfg(j.data)
+        setGuardBlackText((j.data.black || []).join('\n'))
+        setGuardWhiteText((j.data.white || []).join('\n'))
+      }
+    } catch (e) {}
+  }
+
+  const saveGuardSettings = async () => {
+    setGuardSaving(true)
+    try {
+      const r = await fetch('/api/batch/guard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: localStorage.getItem('token') || '' },
+        body: JSON.stringify({
+          enabled: guardCfg.enabled,
+          mode: guardCfg.mode,
+          black: guardBlackText,
+          white: guardWhiteText
+        })
+      })
+      const j = await r.json()
+      if (j && j.status === 0) setGuardNotice('拦截规则已保存并立即生效')
+      else setGuardNotice(j.message || '保存失败')
+    } catch (e) {
+      setGuardNotice('保存失败')
+    } finally {
+      setGuardSaving(false)
+    }
+  }
+
   const [tab, setTab] = useState('command') // command | file
   const [transportMode, setTransportMode] = useState('auto') // auto | ssh | agent
   const [selected, setSelected] = useState(() => new Set())
@@ -322,15 +371,49 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
 
     try {
       const token = localStorage.getItem('token')
-      const resp = await fetch(url, {
+      let bodyObj = payload
+      let confirmedOnce = false
+      let resp = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: token } : {})
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(bodyObj),
         signal: controller.signal
       })
+
+      while (resp.status === 409) {
+        let err = null
+        try { err = await resp.json() } catch (e) {}
+        if (!err || !err.data || !err.data.need_confirm) throw new Error((err && err.message) || '请求冲突')
+        if (confirmedOnce) throw new Error('二次确认后仍被拦截，请检查黑白名单规则')
+
+        const ok = await askConfirm(err.data)
+        if (!ok) {
+          setRunning(false)
+          setError('已取消下发（高危命令未获确认）')
+          setResults(prev => prev.map(r => ({ ...r, status: 'cancelled', error: '用户取消二次确认' })))
+          return
+        }
+
+        const cmdToConfirm = payload.command || postCommand || ''
+        const cr = await fetch('/api/batch/guard/confirm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: localStorage.getItem('token') || '' },
+          body: JSON.stringify({ command: cmdToConfirm })
+        })
+        const cj = await cr.json()
+        if (!cj || !cj.data || !cj.data.confirm_token) throw new Error('签发确认令牌失败')
+        bodyObj = { ...bodyObj, confirm_token: cj.data.confirm_token }
+        confirmedOnce = true
+        resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: token } : {}) },
+          body: JSON.stringify(bodyObj),
+          signal: controller.signal
+        })
+      }
 
       if (!resp.ok) {
         let msg = `批量下发失败 (HTTP ${resp.status})`
@@ -480,9 +563,14 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
               <p className="text-xs text-muted-foreground">多主机高并发 SSH 执行 / SFTP 文件分发管道</p>
             </div>
           </div>
-          <button onClick={close} className="text-muted-foreground hover:text-foreground p-1.5 rounded-md hover:bg-muted transition-colors">
-            <X className="h-5 w-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button onClick={openGuardSettings} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20 text-xs font-semibold transition" title="配置高危命令黑白名单与拦截规则">
+              <ShieldAlert className="h-3.5 w-3.5" /> 高危拦截
+            </button>
+            <button onClick={close} className="text-muted-foreground hover:text-foreground p-1.5 rounded-md hover:bg-muted transition-colors">
+              <X className="h-5 w-5" />
+            </button>
+          </div>
         </div>
 
         {/* 主体 */}
@@ -918,6 +1006,85 @@ export default function BatchCommandModal({ open, onClose, nodes = [] }) {
           )}
         </div>
       </div>
+
+      {/* 高危命令拦截规则设置弹窗 */}
+      {guardCfgOpen && (
+        <div className="fixed inset-0 z-[100] bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-card border border-border rounded-xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-border flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 text-amber-500" />
+                <h3 className="text-sm font-semibold text-foreground">高危命令拦截与白/黑名单设置</h3>
+              </div>
+              <button onClick={() => setGuardCfgOpen(false)} className="p-1 text-muted-foreground hover:text-foreground"><X className="h-4 w-4" /></button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              <div className="flex flex-wrap items-center gap-5 p-3 rounded-lg bg-muted/40 border border-border/60">
+                <label className="flex items-center gap-2 cursor-pointer text-foreground">
+                  <input type="checkbox" checked={guardCfg.enabled} onChange={(e) => setGuardCfg({ ...guardCfg, enabled: e.target.checked })} className="accent-primary" />
+                  启用高危命令拦截
+                </label>
+                <select value={guardCfg.mode} onChange={(e) => setGuardCfg({ ...guardCfg, mode: e.target.value })} className="px-2 py-1 bg-background border border-border rounded text-foreground">
+                  <option value="blacklist">黑名单模式（命中规则需二次确认）</option>
+                  <option value="whitelist">白名单模式（仅白名单命令免确认）</option>
+                </select>
+              </div>
+
+              <div className="p-3 rounded-lg bg-muted/30 border border-border/60 space-y-1.5">
+                <div className="font-medium text-foreground">内置危险命令规则</div>
+                <div className="text-muted-foreground leading-relaxed">rm -rf、格式化 mkfs、裸写磁盘、shutdown/reboot/poweroff、fdisk/parted、kill -9 -1、DROP DATABASE/TABLE、iptables -F、chmod/chown -R 根目录等。命中后弹出二次确认框，确认才下发。</div>
+              </div>
+
+              {guardCfg.mode === 'blacklist' ? (
+                <div className="space-y-1.5">
+                  <label className="font-medium text-foreground">自定义黑名单（每行一条：关键词或 re:正则）</label>
+                  <textarea rows={6} value={guardBlackText} onChange={(e) => setGuardBlackText(e.target.value)} placeholder={'docker rm -f\nsystemctl stop mysqld\nre:rm\\s+-rf\\s+/data'} className="w-full p-2.5 bg-[#0b1220] text-slate-100 font-mono border border-border rounded-md" />
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <label className="font-medium text-foreground">白名单（每行一条前缀/关键词或 re:正则，未命中白名单的命令都需二次确认）</label>
+                  <textarea rows={8} value={guardWhiteText} onChange={(e) => setGuardWhiteText(e.target.value)} placeholder={'nginx -t\nsystemctl status\nls \nre:^echo\\s+'} className="w-full p-2.5 bg-[#0b1220] text-slate-100 font-mono border border-border rounded-md" />
+                  <p className="text-muted-foreground">白名单模式按命令片段逐段匹配（管道或分号每一段都须命中白名单），否则需二次确认。</p>
+                </div>
+              )}
+
+              {guardNotice && <div className="p-2 rounded bg-primary/10 text-primary">{guardNotice}</div>}
+            </div>
+            <div className="px-5 py-3 border-t border-border flex justify-end gap-2">
+              <button onClick={() => setGuardCfgOpen(false)} className="px-4 py-1.5 rounded-md border border-border text-xs text-muted-foreground hover:text-foreground">关闭</button>
+              <button onClick={saveGuardSettings} disabled={guardSaving} className="px-4 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50">{guardSaving ? '保存中...' : '保存设置'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 高危命令二次确认弹窗 */}
+      {confirmPrompt && (
+        <div className="fixed inset-0 z-[110] bg-black/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-xl bg-card border-2 border-red-500/50 rounded-xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-red-500/10 border-b border-red-500/20 flex items-center gap-2.5">
+              <ShieldAlert className="h-5 w-5 text-red-500" />
+              <h3 className="text-base font-bold text-red-500">高危命令拦截 · 需二次确认</h3>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="text-foreground">本次下发命令命中了以下风险规则，为避免生产事故，请确认后再执行：</div>
+              <ul className="space-y-1.5 p-3 rounded-lg bg-red-500/5 border border-red-500/20">
+                {confirmPrompt.reasons.map((r, i) => <li key={i} className="text-red-400 font-mono">• {r}</li>)}
+              </ul>
+              {confirmPrompt.preview && (
+                <div className="space-y-1">
+                  <div className="text-muted-foreground font-medium">将下发的命令内容：</div>
+                  <pre className="p-3 rounded-lg bg-[#0b1220] text-amber-200 font-mono text-xs max-h-40 overflow-auto whitespace-pre-wrap border border-border">{confirmPrompt.preview}</pre>
+                </div>
+              )}
+            </div>
+            <div className="px-5 py-3.5 border-t border-border flex justify-end gap-3">
+              <button onClick={() => { confirmPrompt.resolve(false); setConfirmPrompt(null) }} className="px-4 py-2 rounded-md border border-border text-xs font-medium text-muted-foreground hover:text-foreground transition">取消下发（安全）</button>
+              <button onClick={() => { confirmPrompt.resolve(true); setConfirmPrompt(null) }} className="px-4 py-2 rounded-md bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition">我已确认风险，强制下发</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

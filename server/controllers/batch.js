@@ -4,6 +4,8 @@ const crypto = require('crypto')
 const nodeService = require('../models/node')
 const taskService = require('../models/task')
 const { execOnNode, uploadToNode } = require('../utils/ssh')
+const commandGuard = require('../utils/command_guard')
+const config = require('../config')
 
 // 单次批量任务上限，防止误操作把全部节点一次性打爆
 const MAX_TARGETS = 500
@@ -574,10 +576,85 @@ function makeUploadFactory(req, transport, batchId) {
 }
 
 module.exports = {
+  // 高危命令拦截配置读取（返回内置黑名单清单供前端展示）
+  async guardSettings(ctx) {
+    const cfg = commandGuard.getGuardConfig()
+    ctx.body = {
+      status: 0,
+      message: '',
+      data: {
+        enabled: cfg.enabled,
+        mode: cfg.mode,
+        black: cfg.black,
+        white: cfg.white,
+        confirm_ttl: cfg.confirm_ttl,
+        builtin: [
+          { name: '递归强制删除 (rm -rf)', desc: '强制删除文件/目录可能导致数据丢失' },
+          { name: '磁盘格式化 (mkfs / dd 写盘)', desc: '清空磁盘数据' },
+          { name: '关机 / 重启 (shutdown / reboot / poweroff / halt)', desc: '导致业务中断' },
+          { name: '分区操作 (fdisk / parted)', desc: '破坏磁盘分区' },
+          { name: 'kill -9 -1 / pkill -9', desc: '杀死大量系统进程' },
+          { name: 'DROP DATABASE / DROP TABLE / TRUNCATE', desc: '数据库不可逆删除' },
+          { name: 'iptables -F / nft flush ruleset', desc: '清空防火墙规则' },
+          { name: 'chmod -R 777 / / chown -R ... /', desc: '破坏系统根目录权限' }
+        ]
+      }
+    }
+  },
+
+  // 保存高危命令拦截配置
+  async saveGuardSettings(ctx) {
+    const body = ctx.request.body || {}
+    const old = config.data() || {}
+    const prev = old.command_guard || {}
+    const toLines = (v) => {
+      if (Array.isArray(v)) return v.map((x) => String(x || '').trim()).filter(Boolean)
+      if (typeof v === 'string') return v.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)
+      return null
+    }
+    const black = toLines(body.black) !== null ? toLines(body.black).slice(0, 300) : (Array.isArray(prev.black) ? prev.black : [])
+    const white = toLines(body.white) !== null ? toLines(body.white).slice(0, 300) : (Array.isArray(prev.white) ? prev.white : [])
+    // 校验正则合法性
+    for (const item of [...black, ...white]) {
+      if (item.startsWith('re:')) {
+        try { new RegExp(item.slice(3)) } catch (e) {
+          ctx.status = 400
+          ctx.body = { status: 400, message: '正则表达式无效: ' + item + ' (' + e.message + ')' }
+          return
+        }
+      }
+    }
+    const next = Object.assign({}, old, {
+      command_guard: {
+        enabled: body.enabled === undefined ? (prev.enabled !== false) : Boolean(body.enabled),
+        mode: body.mode === 'whitelist' ? 'whitelist' : 'blacklist',
+        black,
+        white,
+        confirm_ttl: 300
+      }
+    })
+    await config.save(next)
+    ctx.body = { status: 0, message: '', data: { saved: true, black_count: black.length, white_count: white.length } }
+  },
+
+  // 获取一次性放行令牌（仅对已二次确认的特定命令签发）
+  async issueConfirm(ctx) {
+    const body = ctx.request.body || {}
+    const command = String(body.command || '')
+    if (!command) {
+      ctx.status = 400
+      ctx.body = { status: 400, message: '缺少命令内容' }
+      return
+    }
+    const token = commandGuard.issueConfirmToken(command, (ctx.authData && ctx.authData.account) || 'admin')
+    ctx.body = { status: 0, message: '', data: { confirm_token: token } }
+  },
   // 同步批量下发：等待所有目标机返回后一次性给出汇总结果 (适合 curl / 脚本调用)
   async exec(ctx) {
     const { ids, command, timeout, transport } = normalizeRequest(ctx.request.body)
     if (!validateTargets(ctx, ids) || !validateCommand(ctx, command)) return
+    const bodyGuardToken = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
+    if (!commandGuard.guardOrReject(ctx, command, bodyGuardToken)) return
 
     const nodes = await resolveNodes(ids)
     if (!nodes.length) {
@@ -600,6 +677,8 @@ module.exports = {
   async execStream(ctx) {
     const { ids, command, timeout, transport } = normalizeRequest(ctx.request.body)
     if (!validateTargets(ctx, ids) || !validateCommand(ctx, command)) return
+    const bodyGuardToken = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
+    if (!commandGuard.guardOrReject(ctx, command, bodyGuardToken)) return
 
     const nodes = await resolveNodes(ids)
     if (!nodes.length) {
@@ -632,6 +711,10 @@ module.exports = {
     const batchId = 'u_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
     if (!(await resolveUploadFile(ctx, req, batchId))) return
     if (!validateUpload(ctx, req)) return
+    if (req.command) {
+      const ut = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
+      if (!commandGuard.guardOrReject(ctx, req.command, ut)) return
+    }
 
     const { results, success, error } = await runBatch(nodes, makeUploadFactory(req, req.transport, batchId))
 
@@ -657,6 +740,10 @@ module.exports = {
     const batchId = 'u_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex')
     if (!(await resolveUploadFile(ctx, req, batchId))) return
     if (!validateUpload(ctx, req)) return
+    if (req.command) {
+      const ut = (ctx.request.body || {}).confirm_token || ctx.get('x-confirm-token')
+      if (!commandGuard.guardOrReject(ctx, req.command, ut)) return
+    }
 
     await streamOperation(
       ctx,

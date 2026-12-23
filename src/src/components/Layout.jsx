@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom'
-import { Activity, Settings, LogOut, LogIn, Shield, Sun, Moon, ArrowDown, ArrowUp, User, Radar, ClipboardCheck, Bug } from 'lucide-react'
+import { Activity, Settings, LogOut, LogIn, Shield, Sun, Moon, ArrowDown, ArrowUp, User, Radar, ClipboardCheck, Bug, Network } from 'lucide-react'
+import SshConnectButton from './SshConnectButton'
 
 export default function Layout({ onlineCount = 0, totalCount = 0, txTotal = 0, rxTotal = 0 }) {
   const location = useLocation()
@@ -63,6 +64,9 @@ export default function Layout({ onlineCount = 0, totalCount = 0, txTotal = 0, r
           {/* 全局集群吞吐与快捷操作 */}
           <div className="flex items-center gap-3 sm:gap-5">
             
+            {/* SSH 分屏终端入口（仅管理员） */}
+            {isLoggedIn && <SshConnectButton />}
+
             {/* 汇总指标 Badge */}
             <div className="hidden lg:flex items-center gap-3 text-xs bg-muted/50 border border-border/80 px-3.5 py-1.5 rounded-full font-mono">
               <div className="flex items-center gap-1.5">
@@ -128,6 +132,7 @@ export default function Layout({ onlineCount = 0, totalCount = 0, txTotal = 0, r
                         <Bug className="h-4 w-4 text-muted-foreground" />
                         漏洞扫描
                       </Link>
+                      <Link to="/orchestration" onClick={() => setUserMenuOpen(false)} className="flex items-center gap-2.5 px-3 py-2 text-sm rounded-md hover:bg-muted transition text-foreground"><Network className="h-4 w-4 text-muted-foreground" />任务编排</Link>
                       <Link
                         to="/discover"
                         onClick={() => setUserMenuOpen(false)}

@@ -80,6 +80,17 @@ https://github.com/4kercc/ServerWatch/raw/master/assets/demo.mp4
   - 扫描结果生成自包含 HTML 报告（网络/Web 漏洞与主机软件漏洞分区展示，严重/高危/中危/低危分级、URL、证据、修复建议、CVE）；**主机软件漏洞会显示具体文件路径**（JAR/WAR、npm、pip 等组件的 `path/paths` 直接写进证据列，便于定位所属应用）；**按 IP 分区查看**：主机清单中点击任意 IP 即跳转到该主机的独立漏洞分区，汇总网络/Web 与主机软件两类结果，手机端使用卡片式主机列表；支持**手机端页面内嵌全屏预览**、在线查看、下载、打包 ZIP 下载全部、删除，永久保存 + 100 条/页分页。
   - 扫描由 ServerWatch 服务端发起，目标需从服务端网络可达；若未放置 sbscan 二进制，页面会提示配置路径并跳过定时任务。
 
+- 🧩 **任务编排（多子任务按 IP 自动分派）**：
+  - 一个编排可定义多个子任务，每个子任务写明目标 IP / CIDR / IP 范围与执行步骤（安装系统包、下发主控安装包、执行命令、管理服务），启动时按 IP 自动分派执行；支持服务器并行或子任务串行。
+  - **主控包库**统一存放安装包（rpm、deb、makeself .run 等，最大 5GB 分片上传至 /root/packages），上传后一键生成对应安装子任务；内置 RPM 安装、.run 安装、命令执行取返回值等常用模板；支持步骤表单与 YAML 双模式编辑、执行前分派预览与运行过程实时进度查看。
+
+- 🖥️ **右上角「SSH连接」分屏终端中心**：
+  - 右上角「SSH连接」按钮支持选择最多 4 台服务器同时连接并分屏并排显示（SSH 或探针 Agent），每台可独立选择 SSH 长连接、Agent 长连接 PTY（交互式 Shell，支持 vim/top/read）或探针命令控制台；无 python3 时自动回退控制台。
+
+- 🛡️ **高危命令拦截与二次确认**：
+  - 批量命令/文件后部署命令/任务编排统一内置高危命令防护（rm -rf、格式化、关机等）；支持在批量下发右上角「高危拦截」切换黑名单/白名单模式并自定义规则（关键词或 re:正则）。
+  - 命中高危规则时服务端返回 409 拦截并弹出二次确认框，用户确认后签发一次性令牌（绑定命令内容）才放行执行。
+
 - 🤖 **标准 MCP 服务（供其他 Agent 调用）**：
   - 内置标准 MCP HTTP 端点 `POST /mcp`（JSON-RPC 2.0），支持 `initialize` / `tools/list` / `tools/call` / `ping`。
   - 提供工具：`list_nodes`、`get_node`、`exec_command`、`batch_exec`、`run_inspection`、`list_inspection_reports`、`run_vulnerability_scan`、`list_vulnerability_reports`、`get_report`。

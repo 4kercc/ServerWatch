@@ -11,6 +11,7 @@ router.get('/server/create', index)
 router.get('/discover', index)
 router.get('/inspection', index)
 router.get('/vulnerability', index)
+router.get('/orchestration', index)
 router.get('/setting', index)
 router.get('/signin', index)
 
